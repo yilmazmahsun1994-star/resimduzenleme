@@ -61,7 +61,8 @@ hizalamak bu yüzden dikişte kayma bırakır. BirleşUlan fotoğrafları bölge
 | Yüzeyler | Eşleşmelerden sahnedeki düzlemler (masa, kutunun üstü) tek tek çıkarılır |
 | Kayma haritası | Her nokta için iki yönlü yoğun optik akış; gidip dönünce aynı yere gelmeyen ölçüm atılır, yeri çevresinden doldurulur |
 | Dikiş | Nesne kenarlarından ve kuşkulu yerlerden kaçınır |
-| Esnetme | Kaymayı iki fotoğraf yarı yarıya paylaşır; esneme dikişin çevresinde kalır, uzakta yumuşakça söner |
+| Sabitleme | Elektronik görüntü sabitlemedeki (EIS) gibi, kaymanın ortak bölümü her fotoğrafa tek bir düzgün hareket olarak uygulanır; düz çizgiler düz kalır |
+| Temas kenarında esnetme | Artan fark yalnızca iki fotoğrafın birbirine değdiği kenarda, yarı yarıya paylaşılarak esnetilir; uzaklaştıkça söner. Haritanın kendi üstüne katlanması engellenir |
 
 Yüzey gerçekten düzse esnetme hiç yapılmaz, Dikişsiz Birleştirici'nin hassas yöntemi kullanılır.
 
@@ -70,10 +71,10 @@ içindeki `cuts` ölçüsü):
 
 | Çekim | Dikişsiz Birleştirici | BirleşUlan |
 |---|---|---|
-| 2 kare, 11 cm kaydırma | %2,84 | %0,54 |
-| 2 kare, 18 cm kaydırma | %1,30 | %0,04 |
-| 3 kare, 13 cm kaydırma | birleştiremedi | %0,04 |
-| 4 kare, 10 cm kaydırma | %8,53 | %0,57 |
+| 2 kare, 11 cm kaydırma | %2,84 | %0,01 |
+| 2 kare, 18 cm kaydırma | %1,30 | %0,26 |
+| 3 kare, 13 cm kaydırma | birleştiremedi | %0,10 |
+| 4 kare, 10 cm kaydırma | %8,53 | %0,08 |
 
 Sınırları: yalnızca bir karede görünen yer (nesnenin arkası) ötekine uydurulamaz; yakın nesnelerin hemen kenarında
 çizgiler hafif kıvrılabilir. Çekim arasında kıpırdayan nesneler yarım ya da çift çıkabilir. Pikseller yeniden örneklenir
@@ -124,6 +125,7 @@ Bilinmesi gerekenler:
 |---|---|---|
 | 2 × 12 MP yan yana | 10,2 sn | 1,6 sn |
 | 6 × 12 MP dikişsiz → 37 MP | 40,5 sn (ilk taslak) | 11,5 sn |
+| 2 × 12 MP esnek (BirleşUlan) → 14 MP | – | 13 sn |
 
 - **CPU:** Fotoğraf çözme, eşleme, karo işleme ve PNG sıkıştırma bütün çekirdeklere dağıtılır.
 - **RAM:** Boş belleğin %60'ına kadarı kullanılır; sığdığı kadar fotoğraf aynı anda çözülür. Dikişsiz birleştirmede

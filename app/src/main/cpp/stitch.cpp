@@ -664,6 +664,27 @@ double align_all(std::vector<Photo>& photos, Lens& lens, std::vector<Match>& mat
     return error;
 }
 
+// Sabitleme, ayrıntısı bol küçük bir nesneye değil görüntünün çoğunu kaplayan zemine göre yapılmalı:
+// her bölgeden en çok birkaç eşleşme alınır.
+std::vector<Match> spread_evenly(const std::vector<Photo>& photos, const std::vector<Match>& matches) {
+    constexpr int cells = 14, most = 3;
+    std::vector<Match> out;
+    for (const Match& m : matches) {
+        const Photo& p = photos[size_t(m.a)];
+        const double cell = double(std::max(p.width, p.height)) / cells;
+        int count[cells + 1][cells + 1] = {};
+        Match kept{m.a, m.b, {}, {}};
+        for (size_t i = 0; i < m.size(); i++) {
+            int& c = count[std::clamp(int(m.p[i].y / cell), 0, cells)][std::clamp(int(m.p[i].x / cell), 0, cells)];
+            if (c++ >= most) continue;
+            kept.p.push_back(m.p[i]);
+            kept.q.push_back(m.q[i]);
+        }
+        out.push_back(kept.size() >= 12 ? std::move(kept) : m);
+    }
+    return out;
+}
+
 // Derinlikli sahnede tek düzlem herkese uymaz: bütün eşleşmelere birden en yakın uzlaşma konumunu bulur.
 // Sahne aslında düzse bunu fark edip hassas yönteme geçer ve ortalama kaymayı döndürür; değilse -1. matches değişmez.
 double align_loosely(std::vector<Photo>& photos, Lens& lens, const std::vector<Match>& matches, int reference,
@@ -677,7 +698,7 @@ double align_loosely(std::vector<Photo>& photos, Lens& lens, const std::vector<M
     const auto sound = [&] {
         return std::all_of(photos.begin(), photos.end(), [&](const Photo& p) { return plausible(p.pose, p, 0.45, 2.2); });
     };
-    adjust(photos, lens, matches, reference, 0.004 * photos[size_t(reference)].half, false);
+    adjust(photos, lens, spread_evenly(photos, matches), reference, 0.004 * photos[size_t(reference)].half, false);
     if (sound()) {
         before.clear();
         for (const Photo& p : photos) before.push_back(p.pose);
@@ -907,7 +928,8 @@ public:
         }, [&](int done) { report(51 + 19 * done / pairs); });
         matches.erase(std::remove_if(matches.begin(), matches.end(), [](const Match& m) { return !m.size(); }), matches.end());
         for (Photo& photo : photos_) { photo.keys = {}; photo.descriptors.release(); }
-        const int reference = initial_poses(photos_, matches, elastic);
+        std::vector<Match> even = elastic ? spread_evenly(photos_, matches) : matches;
+        const int reference = initial_poses(photos_, even, elastic);
         double flat = -1;
         if (elastic) flat = align_loosely(photos_, lens_, matches, reference, [&](int round) { report(72 + 2 * round); });
         else info_.error = align_all(photos_, lens_, matches, reference, [&](int round) { report(72 + 5 * round); });
@@ -1302,7 +1324,7 @@ private:
         return out;
     }
 
-    // masks: dikiş ölçeğinde her fotoğrafın payı. Dikişten uzakta esnemeyi en yumuşak devamıyla değiştirir.
+    // masks: dikiş ölçeğinde her fotoğrafın payı. Esnemeyi fotoğrafların birbirine değdiği kenarla sınırlar.
     void relax(const std::vector<Mat>& masks, const std::vector<cv::Point>& corners, cv::Size size) {
         parallel(int(photos_.size()), [&](int index) {
             const size_t i = size_t(index);
@@ -1322,7 +1344,6 @@ private:
             cv::distanceTransform(border == 0, distance, cv::DIST_L2, 5);
             // Karıştırma dikişin 64 piksel çevresine yayılır; orada esneme aynen kalmalı.
             const double scale = double(size.width) / info_.width;
-            const float keep = float(64 * scale + 3), fade = float(0.02 * (size.width + size.height));
             Mat near(p.shift.size(), CV_32F), mx(near.size(), CV_32F), my(near.size(), CV_32F);
             for (int y = 0; y < near.rows; y++)
                 for (int x = 0; x < near.cols; x++) {
@@ -1330,14 +1351,9 @@ private:
                     my.at<float>(y, x) = float((p.shift_box.y + y + 0.5) / p.shift_scale * scale - 0.5);
                 }
             cv::remap(distance, near, mx, my, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
-            for (int y = 0; y < near.rows; y++)
-                for (int x = 0; x < near.cols; x++) {
-                    float& v = near.at<float>(y, x);
-                    const float d = std::max(0.f, v - keep) / fade;
-                    v = std::exp(-d * d);
-                    if (v < 1e-4f) v = 0;
-                }
-            p.shift = relax_field(p.shift, near);
+            near *= p.shift_scale / scale;
+            p.shift = stabilize_field(p.shift, near, float((64 + 3 / scale) * p.shift_scale),
+                                      float(0.08 * (info_.width + info_.height) * p.shift_scale));
         });
     }
 

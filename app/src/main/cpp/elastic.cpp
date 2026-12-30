@@ -75,6 +75,42 @@ Mat normalize(const Mat& gray, const Mat& covered) {
     return out;
 }
 
+Mat steepness(const Mat& field) {
+    Mat dx, dy, out;
+    cv::Sobel(field, dx, CV_32F, 1, 0, 3, 1 / 8.0);
+    cv::Sobel(field, dy, CV_32F, 0, 1, 3, 1 / 8.0);
+    cv::transform(dx.mul(dx) + dy.mul(dy), out, cv::Matx12f(1, 1));
+    cv::sqrt(out, out);
+    return out;
+}
+
+// Geniş yumuşatma küçük ölçekte yapılır: sonuç neredeyse aynı, süre onda biri.
+Mat soften(const Mat& m, double sigma) {
+    const int shrink = std::max(1, int(sigma / 3));
+    Mat out;
+    if (shrink > 1) cv::resize(m, out, {(m.cols + shrink - 1) / shrink, (m.rows + shrink - 1) / shrink}, 0, 0, cv::INTER_AREA);
+    cv::GaussianBlur(shrink > 1 ? out : m, out, {}, sigma / shrink);
+    if (shrink > 1) cv::resize(out, out, m.size(), 0, 0, cv::INTER_LINEAR);
+    return out;
+}
+
+// Eğimi 1'i aşan kayma alanı kendi üstüne katlanır, aynı ayrıntı birkaç kez görünür. Dik yerler, eğim
+// makul olana dek giderek genişleyen bir çevrede yumuşatılır; kalan alan değişmez.
+void unfold(Mat& field) {
+    constexpr float limit = 0.45f;
+    for (double sigma = 4; sigma < 80; sigma *= 1.5) {
+        Mat steep = steepness(field) > limit;
+        if (!cv::countNonZero(steep)) return;
+        const int reach = int(sigma * 1.5) | 1;
+        cv::dilate(steep, steep, cv::getStructuringElement(cv::MORPH_RECT, {reach, reach}));
+        Mat mix;
+        steep.convertTo(mix, CV_32F, 1 / 255.0);
+        mix = spread(soften(mix, sigma / 2));
+        const Mat smooth = soften(field, sigma);
+        field = field.mul(cv::Scalar::all(1) - mix) + smooth.mul(mix);
+    }
+}
+
 struct Measured { Mat flow, trust; };  // CV_32FC2, CV_32F (0-1)
 
 // Güvenilen ölçümlerden ve eşleşmelerden bütün alan için yumuşak bir tahmin.
@@ -148,8 +184,8 @@ Mat choose(const Mat& a, const Mat& b, const Mat& covered_a, const Mat& covered_
         cost.convertTo(cost, CV_32F);
         cost = cv::min(cost, 80.f);
         cost.setTo(40, (inside == 0) | (covered_a == 0));
-        cv::GaussianBlur(cost, broad, {}, 0.012 * wide);
-        cv::GaussianBlur(cost, cost, {}, 0.004 * wide);
+        broad = soften(cost, 0.012 * wide);
+        cost = soften(cost, 0.004 * wide);
         if (plane) {
             // Kareli örtüde bir kare kaymış sahte düzlem de yerel olarak örtüşür. Görüntünün daha çoğunu tek başına
             // açıklayan düzlem gerçeğidir.
@@ -221,6 +257,14 @@ Mat judge(const Mat& there, const Mat& back, const Mat& rest, const Mat& from, c
             trust.at<float>(y, x) = std::exp(-miss * miss / 2 - d * d - l * l);
         }
     cv::erode(trust, trust, Mat::ones(5, 5, CV_8U));
+    // Çevresi doğrulanmayan küçük adacıklar çoğunlukla rastlantıdır.
+    Mat sure = trust > 0.2, labels, stats, centers;
+    const int count = cv::connectedComponentsWithStats(sure, labels, stats, centers);
+    std::vector<char> small(static_cast<size_t>(count));
+    for (int i = 1; i < count; i++) small[size_t(i)] = stats.at<int>(i, cv::CC_STAT_AREA) < 0.0015 * size.area();
+    for (int y = 0; y < size.height; y++)
+        for (int x = 0; x < size.width; x++)
+            if (small[size_t(labels.at<int>(y, x))]) trust.at<float>(y, x) = 0;
     // Kanıtlanamayan yerde tahminin kendisi hiç yoktan iyidir.
     Mat seen;
     cv::bitwise_and(from_in, inside, seen);
@@ -347,12 +391,7 @@ std::vector<ElasticField> elastic_fields(const std::vector<ElasticLayer>& layers
                 next -= read(k.flow, base + field).mul(spread(weight[size_t(k.other)](l.box) / total));
             field = field * 0.4 + next * 0.6;
         }
-        Mat dx, dy, harsh;
-        cv::Sobel(field, dx, CV_32F, 1, 0, 3, 1 / 8.0);
-        cv::Sobel(field, dy, CV_32F, 0, 1, 3, 1 / 8.0);
-        cv::transform(dx.mul(dx) + dy.mul(dy), harsh, cv::Matx12f(1, 1));
-        cv::sqrt(harsh, harsh);
-        harsh *= 3;
+        Mat harsh = steepness(field) * 3;
         for (const Neighbor& k : neighbors[size_t(i)]) harsh = cv::max(harsh, k.doubt);
         cv::blur(cv::min(harsh, 1.f), harsh, {9, 9});
         fields[size_t(i)] = {field, harsh};
@@ -360,11 +399,65 @@ std::vector<ElasticField> elastic_fields(const std::vector<ElasticLayer>& layers
     return fields;
 }
 
-Mat relax_field(const Mat& field, const Mat& seam) {
-    Mat smooth = fill(field, seam);
+Mat stabilize_field(const Mat& field, const Mat& distance, float keep, float fade) {
+    const cv::Size size = field.size();
+    Mat near(size, CV_32F), decay(size, CV_32F);
+    for (int y = 0; y < size.height; y++)
+        for (int x = 0; x < size.width; x++) {
+            const float d = std::max(0.f, distance.at<float>(y, x) - keep), a = d / (fade * 0.25f), b = d / fade;
+            const float v = std::exp(-a * a);
+            near.at<float>(y, x) = v < 1e-4f ? 0 : v;
+            decay.at<float>(y, x) = std::exp(-b * b);
+        }
+
+    // Kenar boyunca kaymaya en iyi uyan doğrusal hareket. Kenara dik yöndeki eğim ölçülemez; sönümleme onu sıfırda tutar.
+    cv::Matx33d motion = cv::Matx33d::zeros();  // satırlar: 1, x, y katsayıları; ilk iki sütun: dx, dy
+    const double unit = std::hypot(size.width, size.height);
+    std::vector<cv::Vec4d> points;  // x, y, dx, dy
+    for (int y = 0; y < size.height; y += 3)
+        for (int x = 0; x < size.width; x += 3)
+            if (distance.at<float>(y, x) <= keep) {
+                const Point2f d = field.at<Point2f>(y, x);
+                points.emplace_back(x / unit, y / unit, d.x, d.y);
+            }
+    if (points.empty()) return field.clone();
+    cv::Vec2d middle(0, 0);
+    for (const cv::Vec4d& p : points) middle += cv::Vec2d(p[0], p[1]) * (1.0 / double(points.size()));
+    std::vector<double> weight(points.size(), 1);
+    for (int round = 0; round < 8; round++) {
+        cv::Matx33d normal = cv::Matx33d::zeros(), right = cv::Matx33d::zeros();
+        double total = 0;
+        for (size_t i = 0; i < points.size(); i++) {
+            const cv::Vec3d v(1, points[i][0] - middle[0], points[i][1] - middle[1]);
+            const cv::Vec3d t(points[i][2], points[i][3], 0);
+            normal += weight[i] * (v * v.t());
+            right += weight[i] * (v * t.t());
+            total += weight[i];
+        }
+        normal(1, 1) += 0.01 * total;
+        normal(2, 2) += 0.01 * total;
+        motion = normal.inv() * right;
+        // Tek bir yakın nesnenin sapması bütün fotoğrafı sürüklemesin.
+        for (size_t i = 0; i < points.size(); i++) {
+            const cv::Vec3d v(1, points[i][0] - middle[0], points[i][1] - middle[1]);
+            const cv::Vec3d f = motion.t() * v;
+            const double miss = std::hypot(f[0] - points[i][2], f[1] - points[i][3]);
+            weight[i] = 1 / std::max(1.0, miss / 3);
+        }
+    }
+    Mat steady(size, CV_32FC2);
+    for (int y = 0; y < size.height; y++)
+        for (int x = 0; x < size.width; x++) {
+            const cv::Vec3d f = motion.t() * cv::Vec3d(1, x / unit - middle[0], y / unit - middle[1]);
+            steady.at<Point2f>(y, x) = {float(f[0]), float(f[1])};
+        }
+
+    const Mat rest = field - steady, exact = spread(near);
+    Mat smooth = fill(rest, near);
     cv::GaussianBlur(smooth, smooth, {}, 10);
-    const Mat near = spread(seam);
-    return field.mul(near) + smooth.mul(cv::Scalar::all(1) - near);
+    Mat result = steady + rest.mul(exact) + smooth.mul(cv::Scalar::all(1) - exact).mul(spread(decay));
+    unfold(result);
+    return result;
 }
 
 }  // namespace engine

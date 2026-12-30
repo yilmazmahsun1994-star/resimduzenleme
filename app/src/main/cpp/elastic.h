@@ -30,8 +30,9 @@ struct ElasticField {
 std::vector<ElasticField> elastic_fields(const std::vector<ElasticLayer>& layers, const std::vector<ElasticPair>& pairs,
                                          cv::Size canvas);
 
-// Fotoğrafların yalnızca dikiş boyunca uyuşması yeterlidir. Dikişe yakın yerde (seam > 0) kaymayı korur, uzaklaştıkça
-// yerine en yumuşak devamını koyar; böylece nesnelerin biçimi gereksiz yere bozulmaz. seam: CV_32F, 0-1.
-cv::Mat relax_field(const cv::Mat& field, const cv::Mat& seam);
+// Görüntü sabitlemedeki (EIS) gibi iki adım: temas kenarındaki kaymanın ortak bölümü bütün fotoğrafa tek bir düzgün
+// hareket olarak uygulanır (düz çizgiler düz kalır); artan fark yalnızca kenarda esnetilir ve uzaklaştıkça söner.
+// distance: her noktanın temas kenarına uzaklığı. keep: esnemenin aynen korunduğu, fade: söndüğü uzaklık.
+cv::Mat stabilize_field(const cv::Mat& field, const cv::Mat& distance, float keep, float fade);
 
 }  // namespace engine
