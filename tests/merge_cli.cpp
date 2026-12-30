@@ -19,6 +19,8 @@ int main(int argc, char** argv) try {
         const auto image = engine::decode(read_file(argv[2]));
         std::printf("%d %d %d %s\n", image.info.width, image.info.height, image.info.bits,
                     engine::color_label(image.info.color).c_str());
+        for (const uint8_t b : engine::color_key(image.info.color)) std::printf("%02x", b);
+        std::printf("\n");
         return 0;
     }
     if (argc == 4) {

@@ -21,6 +21,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -49,6 +51,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -151,15 +154,19 @@ private fun Screen(model: MergeViewModel, onView: (Uri) -> Unit, onShare: (Uri) 
     val idle = model.progress == null
     val infos = model.photos.mapNotNull { it.info }
     val plan = layout(infos, model.direction, model.fit)
+    // Önizleme listenin başına sonradan eklenir; eklenince görünür olsun.
+    val list = rememberLazyListState()
+    val previewing = infos.size > 1
+    LaunchedEffect(previewing) { list.scrollToItem(0) }
     Scaffold(
         topBar = { CenterAlignedTopAppBar(title = { Text(stringResource(R.string.app_name)) }) },
-        bottomBar = { if (model.photos.isNotEmpty()) BottomBar(model, plan.takeIf { infos.size > 1 }, onView, onShare) },
+        bottomBar = { if (model.photos.isNotEmpty()) BottomBar(model, plan.takeIf { previewing }, onView, onShare) },
     ) { insets ->
         LazyColumn(
-            Modifier.fillMaxSize().padding(insets).padding(horizontal = 16.dp),
+            Modifier.fillMaxSize().padding(insets).padding(horizontal = 16.dp), state = list,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (infos.size > 1) {
+            if (previewing) {
                 item("preview") { Preview(infos, plan, model.background) }
                 item("options") { Options(model, infos, idle) }
             } else if (model.photos.isEmpty()) {
@@ -310,7 +317,7 @@ private fun PhotoRow(photo: Photo, index: Int, last: Int, enabled: Boolean, mode
 private fun Tool(symbol: String, description: String, enabled: Boolean, onClick: () -> Unit) {
     TextButton(
         onClick, Modifier.size(44.dp).semantics { contentDescription = description }, enabled,
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+        contentPadding = PaddingValues(0.dp),
     ) { Text(symbol, style = MaterialTheme.typography.titleMedium) }
 }
 

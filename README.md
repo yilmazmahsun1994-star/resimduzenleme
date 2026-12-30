@@ -4,6 +4,8 @@ Telefonla çekilen HEIF/HEIC fotoğrafları **yan yana** ya da **üst üste**, t
 olmadan tek görselde birleştirir. Android 10 ve üzerinde çalışır. İnternet dahil hiçbir izin istemez;
 fotoğraflar telefondan çıkmaz.
 
+<img src="docs/ekran.jpg" width="270" alt="Uygulama ekranı: iki fotoğraf yan yana, 7.056 × 4.032 piksel">
+
 ## Kurulum
 
 1. Telefonda [`apk/HEIF-Birlestirici.apk`](apk/HEIF-Birlestirici.apk) dosyasını indirip açın.
@@ -46,6 +48,8 @@ Bilinmesi gerekenler:
 - Fotoğrafların renk profilleri farklıysa sonuç ilkinin profilini taşır; uygulama bu durumda uyarır.
 - EXIF (konum, çekim bilgisi), hareketli fotoğraf ve HDR parlaklık haritası (gain map) sonuca aktarılmaz.
 - WhatsApp gibi uygulamalar görselleri küçültür; kaliteyi korumak için "belge" olarak gönderin.
+- 12 MP'lik fotoğraflarda motorun bellek kullanımı 150 MB dolayındadır; 200 MP'lik tek bir fotoğraf ise 1,4 GB ister ve
+  belleği az telefonlarda açılmayabilir.
 - Örtüşen kareleri hizalayan bir panorama uygulaması değildir; fotoğrafları kenar kenara koyar.
 
 ## Nasıl çalışır?

@@ -77,10 +77,6 @@ Java_com_heifbirlestirici_Engine_nativeInspect(JNIEnv* env, jobject, jint fd, ji
         const auto image = engine::decode(read_fd(fd));
         const auto thumb = engine::thumbnail(image, max_side);
         const auto& info = image.info;
-        auto key = info.color.icc;
-        key.push_back(uint8_t(info.color.primaries));
-        key.push_back(uint8_t(info.color.transfer));
-
         const jint numbers[5] = {info.width, info.height, info.bits, thumb.width, thumb.height};
         jintArray ints = env->NewIntArray(5);
         if (!ints) return nullptr;
@@ -89,7 +85,7 @@ Java_com_heifbirlestirici_Engine_nativeInspect(JNIEnv* env, jobject, jint fd, ji
         if (!result) return nullptr;
         env->SetObjectArrayElement(result, 0, ints);
         env->SetObjectArrayElement(result, 1, env->NewStringUTF(engine::color_label(info.color).c_str()));
-        env->SetObjectArrayElement(result, 2, to_java(env, key));
+        env->SetObjectArrayElement(result, 2, to_java(env, engine::color_key(info.color)));
         env->SetObjectArrayElement(result, 3, to_java(env, thumb.rgba));
         return result;
     });

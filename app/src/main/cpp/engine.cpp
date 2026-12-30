@@ -67,6 +67,21 @@ Source open(const Bytes& file) {
     return s;
 }
 
+uint32_t u32(const Bytes& d, size_t p) {
+    return p + 4 <= d.size() ? uint32_t(d[p]) << 24 | d[p + 1] << 16 | d[p + 2] << 8 | d[p + 3] : 0;
+}
+
+// ICC profilindeki etiketin içeriği; yoksa ya da bozuksa boş.
+Bytes icc_tag(const Bytes& icc, const char* name) {
+    for (size_t i = 0, p = 132; i < std::min<uint32_t>(u32(icc, 128), 100); i++, p += 12) {
+        if (p + 12 > icc.size() || std::memcmp(&icc[p], name, 4) != 0) continue;
+        const size_t at = u32(icc, p + 4), size = u32(icc, p + 8);
+        if (at > icc.size() || size > icc.size() - at) return {};
+        return {icc.begin() + ptrdiff_t(at), icc.begin() + ptrdiff_t(at + size)};
+    }
+    return {};
+}
+
 // ------------------------------------------------------------------ Lanczos-3
 
 struct Taps { int index[6]; float weight[6]; };
@@ -315,22 +330,14 @@ Image enlarge(Image image, int width, int height) {
 
 std::string color_label(const Color& color) {
     if (!color.icc.empty()) {
-        const Bytes& d = color.icc;
-        const auto u32 = [&](size_t p) -> size_t {
-            return p + 4 <= d.size() ? size_t(d[p]) << 24 | d[p + 1] << 16 | d[p + 2] << 8 | d[p + 3] : 0;
-        };
-        for (size_t i = 0, p = 132; i < std::min<size_t>(u32(128), 100); i++, p += 12) {
-            if (u32(p) != 0x64657363) continue;  // 'desc'
-            const size_t at = u32(p + 4);
-            const bool unicode = u32(at) == 0x6d6c7563;  // 'mluc'
-            const size_t from = unicode ? at + u32(at + 24) + 1 : at + 12;
-            const size_t size = std::min<size_t>(unicode ? u32(at + 20) : u32(at + 8), 128);
-            std::string name;
-            for (size_t q = from; q < from + size && q < d.size(); q += unicode ? 2 : 1)
-                if (d[q] >= 32 && d[q] < 127) name += char(d[q]);
-            if (!name.empty()) return name;
-        }
-        return "ICC";
+        const Bytes d = icc_tag(color.icc, "desc");
+        const bool unicode = d.size() >= 28 && std::memcmp(d.data(), "mluc", 4) == 0;
+        const size_t from = unicode ? size_t(u32(d, 24)) + 1 : 12;
+        const size_t size = std::min<size_t>(unicode ? u32(d, 20) : u32(d, 8), 128);
+        std::string name;
+        for (size_t q = from; q < from + size && q < d.size(); q += unicode ? 2 : 1)
+            if (d[q] >= 32 && d[q] < 127) name += char(d[q]);
+        return name.empty() ? "ICC" : name;
     }
     if (!color.primaries) return "sRGB";
     std::string name = color.primaries == 1 ? "BT.709" : color.primaries == 9 ? "BT.2020"
@@ -338,6 +345,19 @@ std::string color_label(const Color& color) {
     if (color.transfer == 16) name += " HDR (PQ)";
     if (color.transfer == 18) name += " HDR (HLG)";
     return name;
+}
+
+Bytes color_key(const Color& color) {
+    if (color.icc.empty()) return {uint8_t(color.primaries), uint8_t(color.transfer)};
+    if (color_label(color).rfind("sRGB", 0) == 0) return {0, 0};  // etiketsiz sRGB ile aynı
+    if (!icc_tag(color.icc, "A2B0").empty()) return color.icc;  // tablolu profil: tamamı önemli
+    Bytes key;
+    for (const char* name : {"rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"}) {
+        const Bytes tag = icc_tag(color.icc, name);
+        if (tag.empty()) return color.icc;
+        key.insert(key.end(), tag.begin(), tag.end());
+    }
+    return key;
 }
 
 Thumbnail thumbnail(const Image& image, int max_side) {

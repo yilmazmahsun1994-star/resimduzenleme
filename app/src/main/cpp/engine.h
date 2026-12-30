@@ -46,6 +46,8 @@ Info probe(const Bytes& file);
 Image decode(const Bytes& file);
 Image enlarge(Image image, int width, int height);
 std::string color_label(const Color& color);
+// Renkleri aynı yorumlatan profillerde aynı olan bayt dizisi (ad, telif gibi alanlar sayılmaz).
+Bytes color_key(const Color& color);
 
 struct Thumbnail { int width, height; std::vector<uint8_t> rgba; };
 Thumbnail thumbnail(const Image& image, int max_side);
