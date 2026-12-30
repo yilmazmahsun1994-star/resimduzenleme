@@ -30,8 +30,20 @@ uniform vec4 lens;      // k1, k2, yarı köşegen, -
 uniform vec2 center;
 uniform vec2 last;      // genişlik - 1, yükseklik - 1
 uniform vec4 lowMap;    // karo -> küçük harita: ax, bx, ay, by
+layout(binding = 4) uniform sampler2D shift;
+uniform vec4 shiftMap;  // karo -> esneme haritası
+uniform bool elastic;
+vec2 bend(vec2 at) {
+    if (!elastic) return at;
+    vec2 top = vec2(textureSize(shift, 0));
+    vec2 q = clamp(at * shiftMap.xz + shiftMap.yw - 0.5, vec2(0.0), top - 1.001), f = fract(q);
+    ivec2 i = ivec2(q);
+    vec2 a = texelFetch(shift, i, 0).rg, b = texelFetch(shift, i + ivec2(1, 0), 0).rg;
+    vec2 c = texelFetch(shift, i + ivec2(0, 1), 0).rg, d = texelFetch(shift, i + 1, 0).rg;
+    return at + mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
 bool place(ivec2 at, out vec2 p) {
-    vec3 c = toPhoto * vec3(vec2(at), 1.0);
+    vec3 c = toPhoto * vec3(bend(vec2(at)), 1.0);
     p = vec2(-1.0);
     if (c.z <= 1e-9) return false;
     vec2 u = c.xy / c.z;
@@ -342,7 +354,7 @@ public:
     }
 
 private:
-    struct Loaded { GLuint pixels = 0, seam = 0, gain = 0; uint64_t bytes = 0, used = 0; };
+    struct Loaded { GLuint pixels = 0, seam = 0, gain = 0, shift = 0; uint64_t bytes = 0, used = 0; };
 
     size_t output_words() const { return size_t(set_.tile) * size_t(set_.tile) * (set_.deep ? 2 : 1); }
 
@@ -426,6 +438,7 @@ private:
     GLuint upload(const Mat& m) {
         GLenum inside = GL_R32F, format = GL_RED, type = GL_FLOAT;
         if (m.type() == CV_32FC3) { inside = GL_RGB32F; format = GL_RGB; }
+        if (m.type() == CV_32FC2) { inside = GL_RG32F; format = GL_RG; }
         if (m.type() == CV_8UC3) { inside = GL_RGB8UI; format = GL_RGB_INTEGER; type = GL_UNSIGNED_BYTE; }
         if (m.type() == CV_16UC3) { inside = GL_RGB16UI; format = GL_RGB_INTEGER; type = GL_UNSIGNED_SHORT; }
         CV_Assert(m.isContinuous());
@@ -453,6 +466,7 @@ private:
         }
         t.pixels = upload(*photos_[size_t(i)].pixels);
         if (!t.seam) { t.seam = upload(*photos_[size_t(i)].seam); t.gain = upload(*photos_[size_t(i)].gain); }
+        if (!t.shift && !photos_[size_t(i)].shift->empty()) t.shift = upload(*photos_[size_t(i)].shift);
         t.bytes = bytes;
         loaded_ += bytes;
     }
@@ -481,6 +495,11 @@ private:
         glUniform2f(at("last"), float(p.pixels->cols - 1), float(p.pixels->rows - 1));
         glUniform4f(at("lowMap"), float(set_.low), float((origin.x + 0.5) * set_.low - p.low_box.x),
                     float(set_.low), float((origin.y + 0.5) * set_.low - p.low_box.y));
+        glUniform1i(at("elastic"), !p.shift->empty());
+        if (p.shift->empty()) return;
+        const double s = p.shift_scale;
+        glUniform4f(at("shiftMap"), float(s), float((origin.x + 0.5) * s - p.shift_box.x), float(s), float((origin.y + 0.5) * s - p.shift_box.y));
+        texture(4, textures_[size_t(&p - photos_.data())].shift);
     }
     void scale(const char* uniform, const Mat& map, const cv::Rect& box) const {
         glUniform2f(at(uniform), float(map.cols) / float(box.width), float(map.rows) / float(box.height));

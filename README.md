@@ -1,14 +1,15 @@
-# HEIF Birleştirici ve Dikişsiz Birleştirici (Android)
+# BirleşUlan, Dikişsiz Birleştirici ve HEIF Birleştirici (Android)
 
-Telefonla çekilen HEIF/HEIC fotoğrafları birleştirip daha büyük, yüksek çözünürlüklü görseller yapan iki ayrı uygulama:
+Telefonla çekilen HEIF/HEIC fotoğrafları birleştirip daha büyük, yüksek çözünürlüklü görseller yapan üç ayrı uygulama:
 
-| | HEIF Birleştirici | Dikişsiz Birleştirici |
-|---|---|---|
-| Yan yana / üst üste, kayıpsız | ✓ | ✓ |
-| Büyük nesneyi parça parça çekip tek görsel yapma | – | ✓ |
-| İndirme | [`HEIF-Birlestirici.apk`](apk/HEIF-Birlestirici.apk) (8 MB) | [`Dikissiz-Birlestirici.apk`](apk/Dikissiz-Birlestirici.apk) (21 MB) |
+| | HEIF Birleştirici | Dikişsiz Birleştirici | BirleşUlan |
+|---|---|---|---|
+| Yan yana / üst üste, kayıpsız | ✓ | ✓ | ✓ |
+| Düz yüzeyi (poster, belge) parça parça çekip tek görsel yapma | – | ✓ | ✓ |
+| Derinliği olan sahneyi (masa üstü, raf) esnetip birleştirme | – | – | ✓ |
+| İndirme | [`HEIF-Birlestirici.apk`](apk/HEIF-Birlestirici.apk) (8 MB) | [`Dikissiz-Birlestirici.apk`](apk/Dikissiz-Birlestirici.apk) (21 MB) | [`BirlesUlan.apk`](apk/BirlesUlan.apk) (21 MB) |
 
-İkisi yan yana kurulabilir. Android 10 ve üzerinde çalışır, internet dahil hiçbir izin istemez; fotoğraflar
+BirleşUlan ötekilerin bütün özelliklerini içerir. Üçü yan yana kurulabilir. Android 10 ve üzerinde çalışır, internet dahil hiçbir izin istemez; fotoğraflar
 telefondan çıkmaz.
 
 <img src="docs/ekran.jpg" width="270" alt="Uygulama ekranı: iki fotoğraf yan yana, 7.056 × 4.032 piksel">
@@ -48,6 +49,35 @@ Yan yana/üst üste birleştirmeden farklı olarak burada pikseller **birebir ko
 
 Doğru cevabı bilinen sanal çekimlerde (eğim ±5°, uzaklık ±%8, pozlama farkı, gürültü, köşe kararması, mercek
 bozulması) ölçülen sonuç: aslına göre yerel kayma ortanca 0,1, en kötü bölgede 0,6 piksel; keskinlik %94–98.
+
+## BirleşUlan: derinlikli sahneler
+
+Telefon yana kayınca yakındaki nesne uzaktakinden daha çok yer değiştirir (paralaks). Fotoğrafı tek bir düz levha gibi
+hizalamak bu yüzden dikişte kayma bırakır. BirleşUlan fotoğrafları bölge bölge esnetir; kusursuz çekim istemez.
+
+| Aşama | Yöntem |
+|---|---|
+| Kaba konum | Önce yalnızca benzersiz ayrıntılar (yazı, damar) eşlenir; kareli örtü gibi tekrar eden desenler sonra o konumun yakınında aranır, bir kare yandakiyle karışmaz |
+| Yüzeyler | Eşleşmelerden sahnedeki düzlemler (masa, kutunun üstü) tek tek çıkarılır |
+| Kayma haritası | Her nokta için iki yönlü yoğun optik akış; gidip dönünce aynı yere gelmeyen ölçüm atılır, yeri çevresinden doldurulur |
+| Dikiş | Nesne kenarlarından ve kuşkulu yerlerden kaçınır |
+| Esnetme | Kaymayı iki fotoğraf yarı yarıya paylaşır; esneme dikişin çevresinde kalır, uzakta yumuşakça söner |
+
+Yüzey gerçekten düzse esnetme hiç yapılmaz, Dikişsiz Birleştirici'nin hassas yöntemi kullanılır.
+
+Kareli örtü, ahşap, paket ve taşlardan oluşan sanal masa üstünde kopuk ya da çift görünen alan (`verify_stitch.py`
+içindeki `cuts` ölçüsü):
+
+| Çekim | Dikişsiz Birleştirici | BirleşUlan |
+|---|---|---|
+| 2 kare, 11 cm kaydırma | %2,84 | %0,54 |
+| 2 kare, 18 cm kaydırma | %1,30 | %0,04 |
+| 3 kare, 13 cm kaydırma | birleştiremedi | %0,04 |
+| 4 kare, 10 cm kaydırma | %8,53 | %0,57 |
+
+Sınırları: yalnızca bir karede görünen yer (nesnenin arkası) ötekine uydurulamaz; yakın nesnelerin hemen kenarında
+çizgiler hafif kıvrılabilir. Çekim arasında kıpırdayan nesneler yarım ya da çift çıkabilir. Pikseller yeniden örneklenir
+(Lanczos-4), ama fotoğraf küçültülmez ve kayıt kayıpsız PNG'dir.
 
 ## Kullanım: yan yana / üst üste
 
@@ -109,15 +139,17 @@ Bilinmesi gerekenler:
 ```
 app/src/main/java/…    Kotlin + Jetpack Compose arayüz, yerleşim hesabı, Galeri'ye kayıt
 app/src/dikissiz/      Dikişsiz Birleştirici'nin adı ve simgesi
+app/src/birlesulan/    BirleşUlan'ın adı, simgesi ve metinleri
 app/src/main/cpp/      C++ motor ve JNI köprüleri
   engine.cpp             HEIF çözme, Lanczos, yan yana/üst üste birleştirme
   png_writer.h           çok çekirdekli, akışlı PNG yazıcı
-  stitch.cpp, gpu.cpp    dikişsiz birleştirme ve GPU yolu (yalnızca Dikişsiz Birleştirici)
+  stitch.cpp, gpu.cpp    dikişsiz birleştirme ve GPU yolu (HEIF Birleştirici dışında)
+  elastic.cpp            esnek hizalama (BirleşUlan)
 third_party/           libheif 1.23.7 ve libde265 1.1.3 kaynak arşivleri (değiştirilmemiş)
 tests/                 Motor doğrulaması ve test fotoğrafları
 ```
 
-İki uygulama aynı koddan, Gradle'ın `temel` ve `dikissiz` ürün çeşitleri olarak derlenir.
+Üç uygulama aynı koddan, Gradle'ın `temel`, `dikissiz` ve `birlesulan` ürün çeşitleri olarak derlenir.
 
 PNG bant bant doğrudan Galeri dosyasına yazılır; fotoğraflar yalnızca gerektikleri sürece bellekte durur.
 Sonucun tamamı hiçbir an bellekte olmadığından Android'in Bitmap boyut sınırları burada geçerli değildir.
@@ -136,9 +168,10 @@ Android Studio ile projeyi açın ya da (JDK 17+, Android SDK 36, NDK 28.2, CMak
 ```
 ./gradlew assembleTemelRelease       # app/build/outputs/apk/temel/release/
 ./gradlew assembleDikissizRelease    # app/build/outputs/apk/dikissiz/release/
+./gradlew assembleBirlesulanRelease  # app/build/outputs/apk/birlesulan/release/
 ```
 
-Emülatör için dikişsiz uygulamaya `-Pabi=x86_64` ekleyin; OpenCV'nin boyutu yüzünden APK yalnızca ARM içerir.
+Emülatör için son ikisine `-Pabi=x86_64` ekleyin; OpenCV'nin boyutu yüzünden APK yalnızca ARM içerir.
 
 APK hata ayıklama anahtarıyla imzalanır. Kendi bilgisayarınızda derlediğiniz sürümü kurmadan önce depodaki APK'yı
 kaldırmanız gerekir (imza farklı olur). Play Store için `app/build.gradle.kts` içinde kendi anahtarınızı tanımlayın.
@@ -147,7 +180,7 @@ kaldırmanız gerekir (imza farklı olur). Play Store için `app/build.gradle.kt
 
 ```
 ./gradlew testTemelDebugUnitTest                 # yerleşim hesabı
-./gradlew connectedDikissizDebugAndroidTest      # köprüler, CPU/GPU karşılaştırması; telefonda ya da emülatörde
+./gradlew connectedBirlesulanDebugAndroidTest    # köprüler, CPU/GPU karşılaştırması; telefonda ya da emülatörde
 
 # Masaüstünde (OpenCV, EGL ve OpenGL ES geliştirme paketleri gerekir; yalnız merge_cli için WITH_STITCH'i çıkarın)
 cmake -S app/src/main/cpp -B build/host -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST_CLI=ON -DWITH_STITCH=ON
@@ -155,6 +188,7 @@ cmake --build build/host --target merge_cli stitch_cli -j
 pip install numpy pillow av pillow-heif opencv-python-headless
 python3 tests/verify.py build/host/merge_cli [kendi_fotografiniz.heic ...]
 python3 tests/verify_stitch.py build/host/stitch_cli
+ELASTIC=1 python3 tests/verify_stitch.py build/host/stitch_cli      # aynı senaryolar BirleşUlan kipinde
 ```
 
 `verify.py`, kayıpsız kodlanmış test fotoğraflarını birleştirip PNG'deki her değeri özgün piksellerle karşılaştırır.
@@ -165,4 +199,4 @@ sanal çekimler üretir, sonucu sahnenin aslıyla ve GPU yolunu CPU yoluyla kar�
 
 APK'lar, [libheif](https://github.com/strukturag/libheif) ve [libde265](https://github.com/strukturag/libde265)
 kitaplıklarını (LGPL-3.0) içerir. Kaynakları `third_party/` içindedir; proje bunlardan yeniden derlenebilir.
-Dikişsiz Birleştirici ayrıca [OpenCV](https://opencv.org) 4.12 (Apache-2.0) içerir; Gradle bunu Maven Central'dan indirir.
+Dikişsiz Birleştirici ve BirleşUlan ayrıca [OpenCV](https://opencv.org) 4.12 (Apache-2.0) içerir; Gradle bunu Maven Central'dan indirir.

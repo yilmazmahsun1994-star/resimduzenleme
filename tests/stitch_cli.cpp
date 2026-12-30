@@ -1,5 +1,5 @@
 // Dikişsiz birleştirmeyi Android olmadan sınamak için araç.
-//   [GPU=off|only] stitch_cli ÇIKTI.png full|inner GEÇİCİ_KLASÖR DOSYA...
+//   [ELASTIC=1] [GPU=off|only] stitch_cli ÇIKTI.png full|inner GEÇİCİ_KLASÖR DOSYA...
 #include "stitch.h"
 
 #include <chrono>
@@ -18,7 +18,7 @@ int main(int argc, char** argv) try {
         });
     const auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     const double t0 = now();
-    const auto stitcher = engine::Stitcher::align(files, argv[3], [](int) { return true; });
+    const auto stitcher = engine::Stitcher::align(files, argv[3], [](int) { return true; }, std::getenv("ELASTIC") != nullptr);
     const double t1 = now();
     const auto& i = stitcher->info();
     const engine::Rect area = std::string(argv[2]) == "inner" ? i.inner : engine::Rect{0, 0, i.width, i.height};

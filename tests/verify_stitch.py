@@ -2,6 +2,7 @@
 
 Kullanım: python3 tests/verify_stitch.py STITCH_CLI [KLASÖR] [senaryo ...]
           python3 tests/verify_stitch.py fixtures tests/stitch_fixtures   (cihaz testinin fotoğraflarını üretir)
+ELASTIC=1 ortam değişkeni bütün senaryoları BirleşUlan'ın esnek hizalamasıyla çalıştırır.
 Gerekenler: numpy, pillow, pillow-heif, opencv-python-headless
 """
 import os
@@ -15,6 +16,8 @@ import cv2
 import numpy as np
 import pillow_heif
 from PIL import Image
+
+import scene3d
 
 pillow_heif.register_heif_opener()
 Image.MAX_IMAGE_PIXELS = None
@@ -80,9 +83,9 @@ def save(img, path, deep=False):
         Image.fromarray(np.round(img).astype(np.uint8)).save(path, quality=92)
 
 
-def run(name, photos, area="inner", gpu="off"):
+def run(name, photos, area="inner", gpu="off", env=()):
     out = OUT / f"{name}_{gpu}.png"
-    env = dict(os.environ, GPU=gpu)
+    env = {**os.environ, **dict(env), "GPU": gpu}
     env.setdefault("EGL_PLATFORM", "surfaceless")
     r = subprocess.run([CLI, out, area, OUT, *photos], capture_output=True, text=True, env=env)
     if r.returncode:
@@ -191,6 +194,62 @@ def scenario(name):
     return name, ok, f"{info} " + " ".join(f"{k}={v:.3f}" if isinstance(v, float) or hasattr(v, "dtype") else f"{k}={v}" for k, v in m.items())
 
 
+def cuts(result, photos):
+    """Kesik ya da çift görünen yerlerin yüzdesi: sonuçtaki her yama en az bir fotoğrafta kesintisiz bulunmalı.
+
+    Yumuşak bükülme serbesttir, kopukluk değildir.
+    """
+    g = cv2.imread(str(result), 0)
+    k = min(1, 1600 / max(g.shape))
+    g = cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+    h, w = g.shape
+    f, best = g.astype(np.float32), np.full((h, w), -1, np.float32)
+    local = lambda a: cv2.GaussianBlur(a, (0, 0), 7)
+    mean = local(f)
+    variance = local(f * f) - mean * mean
+    sift = cv2.SIFT_create(5000)
+    keys, features = sift.detectAndCompute(g, None)
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    for photo in photos:
+        a = np.array(Image.open(photo).convert("L"))
+        s = min(1, 1600 / max(a.shape))
+        a = cv2.resize(a, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        kp, dp = sift.detectAndCompute(a, None)
+        good = [m for m, n in cv2.BFMatcher().knnMatch(features, dp, k=2) if m.distance < .7 * n.distance]
+        H, _ = cv2.findHomography(np.float32([keys[m.queryIdx].pt for m in good]), np.float32([kp[m.trainIdx].pt for m in good]), cv2.RANSAC, 8)
+        back = cv2.WARP_INVERSE_MAP
+        near = cv2.warpPerspective(a, H, (w, h), flags=cv2.INTER_LINEAR | back)
+        inside = cv2.warpPerspective(np.full_like(a, 255), H, (w, h), flags=cv2.INTER_NEAREST | back)
+        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        dis.setFinestScale(0)
+        flow = dis.calc(g, near, None)
+        flow = cv2.GaussianBlur(np.dstack([cv2.medianBlur(flow[..., c], 5) for c in (0, 1)]), (0, 0), 6)
+        t = cv2.remap(near, x + flow[..., 0], y + flow[..., 1], cv2.INTER_LINEAR).astype(np.float32)
+        ok = cv2.remap(inside, x + flow[..., 0], y + flow[..., 1], cv2.INTER_NEAREST)
+        m = local(t)
+        match = (local(f * t) - mean * m) / np.sqrt((variance + 4) * (np.maximum(local(t * t) - m * m, 0) + 4))
+        match[cv2.erode(ok, np.ones((25, 25))) == 0] = -1
+        best = np.maximum(best, match)
+    seen = (best > -1) & (variance > 60)
+    return 100 * (seen & (best < .75)).sum() / seen.sum()
+
+
+def depth(name):
+    """Derinlikli masa üstü: esnek hizalama (BirleşUlan) kopukluk bırakmamalı, GPU aynı sonucu vermeli."""
+    photos = []
+    for i, shot in enumerate(scene3d.series((900, 1200), 2, 13., 9)):
+        photos.append(OUT / f"{name}_{i}.heic")
+        save(shot, photos[-1])
+    env = {"ELASTIC": "1"}
+    out, info, _ = run(name, photos, env=env)
+    if out is None:
+        return name, False, info
+    elastic = cuts(out, photos)
+    other, gpu, _ = run(name, photos, gpu="only", env=env)
+    difference = np.abs(cv2.imread(str(out)).astype(float) - cv2.imread(str(other)).astype(float)).mean()
+    return name, elastic < .6 and difference < .05, f"{info} kesik=%{elastic:.2f} gpu_diff={difference:.3f} gpu_tiles={gpu['gpu_tiles']}"
+
+
 def failures(name):
     rng = np.random.default_rng(5)
     a, b = scene(1500, 1100, 7), scene(1500, 1100, 8)
@@ -208,10 +267,12 @@ if __name__ == "__main__" and sys.argv[1] == "fixtures":
     for i, x in enumerate((420, 850, 1280)):
         photo = shoot(world, (x, 450), (800, 600), rng.uniform(.97, 1.03), 3, rng, light=.15, noise=1)
         save(photo, OUT / f"part{i}.heic")
+    for i, photo in enumerate(scene3d.series((900, 1200), 2, 13., 9)):
+        save(photo, OUT / f"depth{i}.heic")
 elif __name__ == "__main__":
-    names = sys.argv[3:] or ["ideal", "el", "mercek", "onbit", "karisik", "ortusmeyen"]
+    names = sys.argv[3:] or ["ideal", "el", "mercek", "onbit", "karisik", "ortusmeyen", "derinlik"]
     with ThreadPoolExecutor(2) as pool:
-        results = list(pool.map(lambda n: failures(n) if n == "ortusmeyen" else scenario(n), names))
+        results = list(pool.map(lambda n: {"ortusmeyen": failures, "derinlik": depth}.get(n, scenario)(n), names))
     for name, ok, text in results:
         print("GEÇTİ " if ok else "KALDI ", name, text)
     sys.exit(not all(ok for _, ok, _ in results))

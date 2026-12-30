@@ -17,7 +17,7 @@ engine::Progress reporter(JNIEnv* env, jobject progress) {
 }  // namespace
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_heifbirlestirici_Stitch_nativeAlign(JNIEnv* env, jclass, jintArray fds, jstring cache, jobject progress) {
+Java_com_heifbirlestirici_Stitch_nativeAlign(JNIEnv* env, jclass, jintArray fds, jstring cache, jboolean elastic, jobject progress) {
     return guarded(env, [&]() -> jlong {
         std::vector<jint> fd(size_t(env->GetArrayLength(fds)));
         env->GetIntArrayRegion(fds, 0, jsize(fd.size()), fd.data());
@@ -27,18 +27,18 @@ Java_com_heifbirlestirici_Stitch_nativeAlign(JNIEnv* env, jclass, jintArray fds,
         env->ReleaseStringUTFChars(cache, text);
         std::vector<engine::Reader> files;
         for (const jint f : fd) files.push_back([f] { return read_fd(f); });
-        return reinterpret_cast<jlong>(engine::Stitcher::align(files, dir, reporter(env, progress)).release());
+        return reinterpret_cast<jlong>(engine::Stitcher::align(files, dir, reporter(env, progress), elastic).release());
     });
 }
 
-// [genişlik, yükseklik, kırpma x, y, g, y, bit, önizleme g, y, kayma (1/1000 piksel)]
+// [genişlik, yükseklik, kırpma x, y, g, y, bit, önizleme g, y, kayma (1/1000 piksel), esnetildi]
 extern "C" JNIEXPORT jintArray JNICALL
 Java_com_heifbirlestirici_Stitch_nativeInfo(JNIEnv* env, jobject, jlong handle) {
     const auto& i = reinterpret_cast<engine::Stitcher*>(handle)->info();
-    const jint v[10] = {i.width, i.height, i.inner.x, i.inner.y, i.inner.width, i.inner.height,
-                        i.bits, i.preview.width, i.preview.height, jint(i.error * 1000)};
-    jintArray a = env->NewIntArray(10);
-    if (a) env->SetIntArrayRegion(a, 0, 10, v);
+    const jint v[11] = {i.width, i.height, i.inner.x, i.inner.y, i.inner.width, i.inner.height,
+                        i.bits, i.preview.width, i.preview.height, jint(i.error * 1000), i.bent};
+    jintArray a = env->NewIntArray(11);
+    if (a) env->SetIntArrayRegion(a, 0, 11, v);
     return a;
 }
 

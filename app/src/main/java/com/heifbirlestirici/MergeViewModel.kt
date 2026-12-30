@@ -241,7 +241,7 @@ class MergeViewModel(app: Application) : AndroidViewModel(app) {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "Birlesik_${stamp}_${width}x$height.png")
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/HEIF Birleştirici")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/${getApplication<Application>().getString(R.string.folder)}")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val target = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: throw IOException("insert")

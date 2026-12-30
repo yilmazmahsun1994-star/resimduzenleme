@@ -1,4 +1,5 @@
 #include "stitch.h"
+#include "elastic.h"
 #include "gpu.h"
 #include "parallel.h"
 #include "png_writer.h"
@@ -30,6 +31,7 @@ using cv::Point2d;
 constexpr double kFeaturePixels = 2.5e6;  // özellik araması bu boyuta küçültülmüş kopyada yapılır
 constexpr double kLowPixels = 1.2e6;      // ışık eşitleme ve önizleme bu boyutta bir tuvalde hesaplanır
 constexpr double kSeamPixels = 0.35e6;    // dikiş yolu daha da küçüğünde aranır
+constexpr double kFlowPixels = 3e6;       // esnek hizalamanın kayma haritası
 constexpr int kLevels = 4;                // çok bantlı karıştırmanın piramit basamağı
 constexpr int kTile = 512, kMargin = 96;  // ikisi de 2^kLevels'in katı: komşu karolar aynı sonucu verir
 constexpr double kMaxScale = 2.0;
@@ -130,6 +132,24 @@ struct Photo {
     Mat seam;             // CV_32F, low_box boyutunda: bu fotoğrafın kullanılacağı yer
     Mat gain;             // CV_32FC3, low_box'ın kGainStep'te biri: ışık eşitleme çarpanı
 
+    // Esnek hizalama: tuval noktasına eklenecek kayma (tuval pikseli), shift_box boyutunda; yoksa boş.
+    Mat shift;
+    cv::Rect shift_box;
+    double shift_scale = 1;  // tuval -> kayma haritası
+    std::vector<int> unique;  // yalnızca esnek eşleştirmede
+    Mat harsh;               // esnemenin sert olduğu yer; yalnızca dikiş aranırken
+
+    Point2d bend(Point2d c) const {
+        if (shift.empty()) return c;
+        const double x = std::clamp((c.x + 0.5) * shift_scale - 0.5 - shift_box.x, 0.0, shift.cols - 1.001);
+        const double y = std::clamp((c.y + 0.5) * shift_scale - 0.5 - shift_box.y, 0.0, shift.rows - 1.001);
+        const int i = int(x), j = int(y);
+        const float fx = float(x - i), fy = float(y - j);
+        const cv::Point2f *a = shift.ptr<cv::Point2f>(j) + i, *b = shift.ptr<cv::Point2f>(j + 1) + i;
+        const cv::Point2f d = (a[0] * (1 - fx) + a[1] * fx) * (1 - fy) + (b[0] * (1 - fx) + b[1] * fx) * fy;
+        return {c.x + d.x, c.y + d.y};
+    }
+
     Point2d normalize(Point2d p) const { return (p - center) * (1 / half); }
     Point2d pixel(Point2d n) const { return n * half + center; }
 };
@@ -159,11 +179,153 @@ void find_features(Photo& photo) {
 
 constexpr double kUnit = 1000;  // USAC çok küçük koordinatlarda çalışmaz; yarı köşegen = 1000
 
+// Aynı fotoğrafta bundan yakın benzeri olan nokta tekrar eden desenin parçası sayılır (SIFT uzaklığının karesi).
+constexpr int kRepeats = 45000;
+
+int descriptor_distance(const uchar* u, const uchar* v) {
+    int d = 0;
+    for (int k = 0; k < 128; k++) { const int16_t e = int16_t(u[k] - v[k]); d += e * e; }
+    return d;
+}
+
+// Her noktanın aynı fotoğraftaki en yakın benzerine uzaklığı: küçükse desen tekrar ediyordur (kareli örtü, döşeme).
+std::vector<int> uniqueness(const Photo& photo) {
+    const int n = photo.descriptors.rows;
+    std::vector<int> best(size_t(n), INT_MAX);
+    const double apart = 0.03 * photo.half;
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n; j++) {
+            const int d = descriptor_distance(photo.descriptors.ptr(i), photo.descriptors.ptr(j));
+            if (d >= best[size_t(i)] && d >= best[size_t(j)]) continue;
+            if (cv::norm(photo.keys[size_t(i)].pt - photo.keys[size_t(j)].pt) < apart) continue;
+            best[size_t(i)] = std::min(best[size_t(i)], d);
+            best[size_t(j)] = std::min(best[size_t(j)], d);
+        }
+    return best;
+}
+
+// Tek düzleme oturmayan sahnede eşleştirme. Önce yalnızca benzersiz ayrıntılardan kaba konum bulunur; tekrar eden
+// desenler sonra o konumun yakınında aranır, böylece bir kare yandaki eşi seçilmez.
+Match match_elastic(const Photo& A, const Photo& B, Match m) {
+    const int na = A.descriptors.rows, nb = B.descriptors.rows;
+    std::vector<cv::Point2f> pa(static_cast<size_t>(na)), pb(static_cast<size_t>(nb));
+    for (int i = 0; i < na; i++) pa[size_t(i)] = cv::Point2f(A.normalize(A.keys[size_t(i)].pt) * kUnit);
+    for (int j = 0; j < nb; j++) pb[size_t(j)] = cv::Point2f(B.normalize(B.keys[size_t(j)].pt) * kUnit);
+
+    struct Pair { cv::Point2f p, q; };
+    // near: aday aranacak yer; boşsa bütün fotoğraf.
+    const auto search = [&](const std::vector<cv::Point2f>& near, float radius, double ratio, bool distinct) {
+        std::vector<int> best(size_t(na), -1), first(size_t(na), INT_MAX), second(size_t(na), INT_MAX);
+        std::vector<int> back(size_t(nb), -1), back_first(size_t(nb), INT_MAX);
+        for (int i = 0; i < na; i++) {
+            const size_t a = size_t(i);
+            for (int j = 0; j < nb; j++) {
+                const size_t b = size_t(j);
+                if (!near.empty() && (std::abs(pb[b].x - near[a].x) > radius || std::abs(pb[b].y - near[a].y) > radius)) continue;
+                const int d = descriptor_distance(A.descriptors.ptr(i), B.descriptors.ptr(j));
+                // Aynı noktanın ikinci kez bulunmuş hâli rakip sayılmaz.
+                if (d < first[a]) {
+                    if (best[a] >= 0 && cv::norm(pb[size_t(best[a])] - pb[b]) > 8) second[a] = first[a];
+                    first[a] = d;
+                    best[a] = j;
+                } else if (d < second[a] && cv::norm(pb[size_t(best[a])] - pb[b]) > 8) {
+                    second[a] = d;
+                }
+                if (d < back_first[b]) { back_first[b] = d; back[b] = i; }
+            }
+        }
+        std::vector<Pair> found;
+        for (int i = 0; i < na; i++) {
+            const size_t a = size_t(i);
+            if (best[a] < 0 || back[size_t(best[a])] != i || first[a] > 200000) continue;
+            double rival = second[a];
+            if (distinct) {
+                const int own = std::min(A.unique[a], B.unique[size_t(best[a])]);
+                if (own < kRepeats) continue;
+                rival = std::min(rival, double(own));
+            }
+            if (first[a] < ratio * ratio * rival) found.push_back({pa[a], pb[size_t(best[a])]});
+        }
+        return found;
+    };
+    const auto split = [](const std::vector<Pair>& pairs) {
+        std::pair<std::vector<cv::Point2f>, std::vector<cv::Point2f>> out;
+        for (const Pair& k : pairs) { out.first.push_back(k.p); out.second.push_back(k.q); }
+        return out;
+    };
+    // Çevresindekilerle benzer yönde kaymayan eşleşme rastlantıdır.
+    const auto agreeing = [](const std::vector<Pair>& pairs) {
+        std::vector<Pair> kept;
+        for (const Pair& k : pairs) {
+            std::vector<std::pair<float, const Pair*>> near;
+            for (const Pair& o : pairs)
+                if (&o != &k) near.emplace_back(float(cv::norm(o.p - k.p)), &o);
+            const size_t count = std::min<size_t>(8, near.size());
+            std::partial_sort(near.begin(), near.begin() + ptrdiff_t(count), near.end());
+            size_t agree = 0;
+            for (size_t i = 0; i < count; i++)
+                agree += cv::norm((near[i].second->q - near[i].second->p) - (k.q - k.p)) < 8 + 0.3 * near[i].first;
+            if (agree >= 3) kept.push_back(k);
+        }
+        return kept;
+    };
+
+    std::vector<Pair> sure = agreeing(search({}, 0, 0.75, true));
+    if (sure.size() < 12) sure = agreeing(search({}, 0, 0.75, false));  // sahnenin tamamı tekrar ediyor olabilir
+    if (sure.size() < 8) return m;
+    const auto [sp, sq] = split(sure);
+    const Mat h = cv::findHomography(sp, sq, cv::RANSAC, 25);
+    if (h.empty()) return m;
+    const Matx33d H(h);
+    for (const double x : {-0.4, 0.4})
+        for (const double y : {-0.4, 0.4})
+            if (const double k = magnification(H, Point2d(x, y) * kUnit); k < 0.2 || k > 5) return m;
+
+    std::vector<Pair> pairs = sure;
+    for (const float radius : {160.f, 80.f}) {
+        // Beklenen yer: kaba konum + çevredeki güvenilir eşleşmelerin ondan sapması.
+        std::vector<cv::Point2f> near(static_cast<size_t>(na));
+        std::vector<Pair> known;
+        for (const Pair& k : pairs) known.push_back({k.p, k.q - cv::Point2f(apply(H, k.p))});
+        for (size_t i = 0; i < near.size(); i++) {
+            cv::Point2f sum(0, 0);
+            float weight = 1e-6f;
+            for (const Pair& k : known) {
+                const cv::Point2f d = k.p - pa[i];
+                const float r = 1 / (d.dot(d) + 400), w = r * r;
+                sum += k.q * w;
+                weight += w;
+            }
+            near[i] = cv::Point2f(apply(H, pa[i])) + sum / weight;
+        }
+        pairs = agreeing(search(near, radius, 0.85, false));
+        // Kameranın iki konumuyla bağdaşmayanlar atılır (temel matris).
+        if (pairs.size() >= 20) {
+            const auto [p, q] = split(pairs);
+            Mat inliers;
+            const Mat f = cv::findFundamentalMat(p, q, cv::USAC_MAGSAC, 2, 0.999, 5000, inliers);
+            if (!f.empty() && cv::countNonZero(inliers) >= int(pairs.size()) / 3) {
+                std::vector<Pair> kept;
+                for (size_t i = 0; i < pairs.size(); i++)
+                    if (inliers.at<uchar>(int(i))) kept.push_back(pairs[i]);
+                pairs = std::move(kept);
+            }
+        }
+        if (pairs.size() < sure.size()) pairs = sure;
+    }
+    for (const Pair& k : pairs) {
+        m.p.push_back(A.pixel(Point2d(k.p) / kUnit));
+        m.q.push_back(B.pixel(Point2d(k.q) / kUnit));
+    }
+    return m;
+}
+
 // İki fotoğraf örtüşmüyorsa boş döner.
-Match match_pair(const std::vector<Photo>& photos, int a, int b) {
+Match match_pair(const std::vector<Photo>& photos, int a, int b, bool elastic) {
     Match m{a, b, {}, {}};
     const Photo &A = photos[a], &B = photos[b];
     if (A.descriptors.rows < 15 || B.descriptors.rows < 15) return m;
+    if (elastic) return match_elastic(A, B, std::move(m));
     // Her çiftin uzaklığı bir kez hesaplanır, iki yöndeki en yakınlar birlikte çıkar.
     const int na = A.descriptors.rows, nb = B.descriptors.rows;
     std::vector<int> back(size_t(nb), -1), back_distance(size_t(nb), INT_MAX), best(size_t(na), -1);
@@ -206,11 +368,29 @@ Match match_pair(const std::vector<Photo>& photos, int a, int b) {
     return m;
 }
 
-Matx33d fit_pose(const std::vector<Photo>& photos, const Match& m) {
+// Dört köşede de makul büyütme: derinlikli sahneden gelen aşırı perspektifi ayıklar.
+bool plausible(const Matx33d& h, const Photo& p, double low, double high) {
+    for (const double x : {0., 1.})
+        for (const double y : {0., 1.}) {
+            const double m = magnification(h, p.normalize({x * (p.width - 1), y * (p.height - 1)}));
+            if (m < low || m > high) return false;
+        }
+    return true;
+}
+
+Matx33d fit_pose(const std::vector<Photo>& photos, const Match& m, bool elastic) {
     std::vector<Point2d> p, q;
     for (size_t i = 0; i < m.size(); i++) {
         p.push_back(photos[size_t(m.a)].normalize(m.p[i]));
         q.push_back(photos[size_t(m.b)].normalize(m.q[i]));
+    }
+    if (elastic) {
+        const Mat h = cv::findHomography(p, q, cv::RANSAC, 0.012);
+        if (!h.empty() && plausible(Matx33d(h), photos[size_t(m.a)], 0.6, 1.7)) return Matx33d(h);
+        const Mat s = cv::estimateAffinePartial2D(p, q, cv::noArray(), cv::RANSAC, 0.03);
+        if (s.empty()) throw Error(ErrorCode::Tilted, "");
+        const double* v = s.ptr<double>();
+        return {v[0], v[1], v[2], v[3], v[4], v[5], 0, 0, 1};
     }
     const Mat h = cv::findHomography(p, q, 0);
     if (h.empty()) throw Error(ErrorCode::Tilted, "");
@@ -218,7 +398,7 @@ Matx33d fit_pose(const std::vector<Photo>& photos, const Match& m) {
 }
 
 // En güçlü bağlantılardan bir ağaç kurar, ortadaki fotoğrafı referans seçer, ilk konumları zincirler.
-int initial_poses(std::vector<Photo>& photos, std::vector<Match>& matches) {
+int initial_poses(std::vector<Photo>& photos, std::vector<Match>& matches, bool elastic) {
     const int n = int(photos.size());
     std::sort(matches.begin(), matches.end(), [](const Match& x, const Match& y) { return x.size() > y.size(); });
     std::vector<int> group(static_cast<size_t>(n));
@@ -254,7 +434,7 @@ int initial_poses(std::vector<Photo>& photos, std::vector<Match>& matches) {
                 distance[size_t(next)] = farthest + 1;
                 todo.push(next);
                 if (!set) continue;
-                const Matx33d h = fit_pose(photos, *m);  // a -> b
+                const Matx33d h = fit_pose(photos, *m, elastic);  // a -> b
                 Matx33d pose = photos[size_t(at)].pose * (m->a == next ? h : h.inv());
                 photos[size_t(next)].pose = pose * (1 / pose(2, 2));
             }
@@ -484,6 +664,101 @@ double align_all(std::vector<Photo>& photos, Lens& lens, std::vector<Match>& mat
     return error;
 }
 
+// Derinlikli sahnede tek düzlem herkese uymaz: bütün eşleşmelere birden en yakın uzlaşma konumunu bulur.
+// Sahne aslında düzse bunu fark edip hassas yönteme geçer ve ortalama kaymayı döndürür; değilse -1. matches değişmez.
+double align_loosely(std::vector<Photo>& photos, Lens& lens, const std::vector<Match>& matches, int reference,
+                   const std::function<void(int)>& report) {
+    std::vector<Matx33d> before;
+    for (const Photo& p : photos) before.push_back(p.pose);
+    const auto restore = [&] {
+        lens = {};
+        for (size_t i = 0; i < photos.size(); i++) photos[i].pose = before[i];
+    };
+    const auto sound = [&] {
+        return std::all_of(photos.begin(), photos.end(), [&](const Photo& p) { return plausible(p.pose, p, 0.45, 2.2); });
+    };
+    adjust(photos, lens, matches, reference, 0.004 * photos[size_t(reference)].half, false);
+    if (sound()) {
+        before.clear();
+        for (const Photo& p : photos) before.push_back(p.pose);
+    } else {
+        restore();
+    }
+    // Düz sahne: neredeyse her nokta birkaç piksel içinde.
+    std::vector<Match> flat;
+    size_t all = 0, close = 0;
+    for (const Match& m : matches) {
+        const Matx33d h = photos[size_t(m.b)].pose.inv() * photos[size_t(m.a)].pose;
+        Match kept{m.a, m.b, {}, {}};
+        for (size_t i = 0; i < m.size(); i++) {
+            const Point2d r = residual(photos, lens, m, i, h);
+            if (r.dot(r) < 36) { kept.p.push_back(m.p[i]); kept.q.push_back(m.q[i]); }
+        }
+        all += m.size();
+        close += kept.size();
+        flat.push_back(std::move(kept));
+    }
+    if (close > 0.85 * double(all)) {
+        const double error = align_all(photos, lens, flat, reference, report);
+        if (sound()) return error;
+        restore();
+    }
+    return -1;
+}
+
+// Yamulmayı fotoğraflar arasında paylaştırır: hiçbiri ötekilerden çok daha fazla yatmasın ya da gerilmesin.
+// Bütün tuval tek bir düzlem dönüşümünden geçtiği için düz çizgiler düz kalır.
+void share_distortion(std::vector<Photo>& photos) {
+    using Shape = std::array<double, 4>;  // perspektif x, y; en-boy, eğiklik
+    const auto matrix = [](const Shape& s) { return Matx33d(1 + s[2], s[3], 0, s[3], 1 - s[2], 0, s[0], s[1], 1); };
+    const auto cost = [&](const Shape& s) {
+        double sum = 0;
+        for (const Photo& p : photos) {
+            const Matx33d h = matrix(s) * p.pose;
+            double size[4], mean = 0;
+            int i = 0;
+            for (const double x : {0., 1.})
+                for (const double y : {0., 1.}) {
+                    const Point2d u = p.normalize({x * (p.width - 1), y * (p.height - 1)});
+                    if (depth(h, u) < 0.1) return 1e9;
+                    mean += size[i++] = std::log(magnification(h, u));
+                    // Yerel dönüşüm ne kadar benzerlik dönüşümü? (karenin eşkenar dörtgene dönmesi)
+                    const Point2d at = apply(h, u), dx = apply(h, u + Point2d(1e-4, 0)) - at, dy = apply(h, u + Point2d(0, 1e-4)) - at;
+                    const double xx = dx.dot(dx), yy = dy.dot(dy), xy = dx.dot(dy), bend = (xx - yy) / (xx + yy), skew = 2 * xy / (xx + yy);
+                    sum += bend * bend + skew * skew;
+                }
+            for (const double e : size) sum += (e - mean / 4) * (e - mean / 4);
+        }
+        return sum;
+    };
+    Shape shape{};
+    double best = cost(shape);
+    if (best < 0.003 * double(photos.size())) return;
+    for (double step = 0.1; step > 1e-4;) {
+        bool better = false;
+        for (size_t k = 0; k < shape.size() && !better; k++)
+            for (const double d : {step, -step}) {
+                Shape next = shape;
+                next[k] += d;
+                if (const double c = cost(next); c < best) { best = c; shape = next; better = true; break; }
+            }
+        if (!better) step /= 2;
+    }
+    // Ortalama eğimi sıfırla; dik tutulanla yan tutulan karışıksa çoğunluğa değil, merkez fotoğrafa yakın olanlara bak.
+    double turn = 0;
+    int counted = 0;
+    for (Photo& p : photos) {
+        p.pose = matrix(shape) * p.pose;
+        const Point2d x = apply(p.pose, {0.01, 0}) - apply(p.pose, {-0.01, 0});
+        const Point2d y = apply(p.pose, {0, 0.01}) - apply(p.pose, {0, -0.01});
+        const double angle = std::atan2(x.y - y.x, x.x + y.y);
+        if (std::abs(angle) < CV_PI / 4) { turn += angle; counted++; }
+    }
+    if (counted) turn /= counted;
+    const double c = std::cos(turn), s = std::sin(turn);
+    for (Photo& p : photos) p.pose = Matx33d(c, s, 0, -s, c, 0, 0, 0, 1) * p.pose;
+}
+
 // ------------------------------------------------------------------ Tuval
 
 // Bir satırdaki tuval noktalarının fotoğraftaki yerleri. step: örnekler arası tuval pikseli.
@@ -492,7 +767,7 @@ void map_row(const Photo& photo, const Lens& lens, double x0, double y, double s
     const Matx33d& h = photo.from_canvas;
     const double right = photo.width - 1 + 0.01, bottom = photo.height - 1 + 0.01;
     for (int i = 0; i < count; i++) {
-        const Point2d c(x0 + i * step, y);
+        const Point2d c = photo.bend({x0 + i * step, y});
         const double w = depth(h, c);
         mx[i] = my[i] = -1;
         valid[i] = 0;
@@ -528,7 +803,8 @@ Rect largest_inside(const Mat& covered) {
 
 // Örtüşen alanda dikişi, iki fotoğrafın en az farklı olduğu (ya da zaten bir kenarın geçtiği) yoldan geçirir.
 // En ucuz kesit (graph cut) ile çözülür; sonunda her piksel tek bir maskede kalır.
-void cut_seam(const Mat& a, const Mat& b, cv::Point corner_a, cv::Point corner_b, Mat& mask_a, Mat& mask_b) {
+void cut_seam(const Mat& a, const Mat& b, cv::Point corner_a, cv::Point corner_b, Mat& mask_a, Mat& mask_b,
+              const Mat& harsh_a, const Mat& harsh_b) {
     const cv::Rect box_a(corner_a, a.size()), box_b(corner_b, b.size()), common = box_a & box_b;
     if (common.empty()) return;
     // Örtüşmenin çevresi de alınır: yalnız bir fotoğrafın bulunduğu pikseller kesitin iki ucunu belirler.
@@ -551,6 +827,7 @@ void cut_seam(const Mat& a, const Mat& b, cv::Point corner_a, cv::Point corner_b
     Mat difference;
     cv::transform((ia - ib).mul(ia - ib), difference, cv::Matx13f(1, 1, 1));
     cv::sqrt(difference, difference);
+    const Mat harsh = harsh_a.empty() ? Mat() : Mat(cut_out(harsh_a, corner_a) + cut_out(harsh_b, corner_b));
 
     constexpr float terminal = 10000, outside = 1000;
     const int count = box.area();
@@ -568,6 +845,7 @@ void cut_seam(const Mat& a, const Mat& b, cv::Point corner_a, cv::Point corner_b
                 const float edge = std::sqrt(ga.at<float>(y, x)) + std::sqrt(ga.at<float>(y2, x2)) +
                                    std::sqrt(gb.at<float>(y, x)) + std::sqrt(gb.at<float>(y2, x2)) + 1;
                 float w = (difference.at<float>(y, x) + difference.at<float>(y2, x2)) / edge + 1;
+                if (!harsh.empty()) w += 4 * (harsh.at<float>(y, x) + harsh.at<float>(y2, x2));
                 if (!both(y, x) || !both(y2, x2)) w += outside;
                 graph.addEdges(v, y2 * box.width + x2, w, w);
             };
@@ -586,7 +864,7 @@ void cut_seam(const Mat& a, const Mat& b, cv::Point corner_a, cv::Point corner_b
 
 class Panorama final : public Stitcher {
 public:
-    Panorama(const std::vector<Reader>& files, const std::string& dir, const Progress& progress) {
+    Panorama(const std::vector<Reader>& files, const std::string& dir, const Progress& progress, bool elastic) {
         int last = -1;
         const auto report = [&](int percent) {
             if (percent != last && !progress(last = percent)) throw Error(ErrorCode::Cancelled, "");
@@ -617,6 +895,7 @@ public:
             photo.center = {(photo.width - 1) / 2.0, (photo.height - 1) / 2.0};
             photo.half = std::hypot(photo.width, photo.height) / 2;
             find_features(photo);
+            if (elastic) photo.unique = uniqueness(photo);
         }, [&](int done) { report(1 + 49 * done / n); });
         std::vector<Match> matches;
         for (int a = 0; a < n; a++)
@@ -624,13 +903,23 @@ public:
         const int pairs = int(matches.size());
         parallel(pairs, cores(), [&](int i) {
             Match& m = matches[size_t(i)];
-            m = match_pair(photos_, m.a, m.b);
+            m = match_pair(photos_, m.a, m.b, elastic);
         }, [&](int done) { report(51 + 19 * done / pairs); });
         matches.erase(std::remove_if(matches.begin(), matches.end(), [](const Match& m) { return !m.size(); }), matches.end());
         for (Photo& photo : photos_) { photo.keys = {}; photo.descriptors.release(); }
-        const int reference = initial_poses(photos_, matches);
-        info_.error = align_all(photos_, lens_, matches, reference, [&](int round) { report(72 + 5 * round); });
+        const int reference = initial_poses(photos_, matches, elastic);
+        double flat = -1;
+        if (elastic) flat = align_loosely(photos_, lens_, matches, reference, [&](int round) { report(72 + 2 * round); });
+        else info_.error = align_all(photos_, lens_, matches, reference, [&](int round) { report(72 + 5 * round); });
+        if (elastic) share_distortion(photos_);
         place(photos_[size_t(reference)]);
+        // Kusursuz oturan düz yüzeyi (belge, poster) esnetmek yalnızca kalite kaybettirir.
+        info_.bent = elastic && (flat < 0 || flat > 0.7);
+        if (elastic && !info_.bent) info_.error = flat;
+        if (info_.bent) {
+            report(77);
+            bend(matches);
+        }
         report(84);
         compose(report);
         report(100);
@@ -711,6 +1000,7 @@ private:
     Color color_;
     StitchInfo info_;
     double low_ = 1;  // küçük tuvalin ölçeği
+    Matx33d to_reference_;
     Mat needed_;      // CV_32S, küçük tuval: o yörede görünebilecek fotoğrafların bitleri
 
     // Hesaplanan karoların yazıldığı bant
@@ -825,7 +1115,8 @@ private:
         if (use == GpuUse::Off || photos_.size() > 32) return nullptr;
         std::vector<GpuPhoto> photos;
         for (const Photo& p : photos_)
-            photos.push_back({&p.pixels->view, &p.seam, &p.gain, p.low_box, p.from_canvas, p.center, p.half});
+            photos.push_back({&p.pixels->view, &p.seam, &p.gain, p.low_box, p.from_canvas, p.center, p.half,
+                              &p.shift, p.shift_box, p.shift_scale});
         auto gpu = Gpu::create(photos, {lens_.k1, lens_.k2, low_, info_.bits > 8, kTile, kMargin, kLevels, available_memory() / 3});
         if (!gpu) return nullptr;
         stats.gpu = gpu->name();
@@ -913,6 +1204,7 @@ private:
         const double k = 1 / (scale * reference.half);
         const Matx33d to_reference(k, 0, origin.x * k - reference.center.x / reference.half,
                                    0, k, origin.y * k - reference.center.y / reference.half, 0, 0, 1);
+        to_reference_ = to_reference;
         const cv::Rect canvas(0, 0, info_.width, info_.height), low(0, 0, low_width(), low_height());
         for (size_t i = 0; i < photos_.size(); i++) {
             Photo& p = photos_[i];
@@ -930,39 +1222,147 @@ private:
     int low_width() const { return std::max(1, int(std::ceil(info_.width * low_))); }
     int low_height() const { return std::max(1, int(std::ceil(info_.height * low_))); }
 
+    // Fotoğrafı `scale` ölçeğindeki tuvalin `box` bölümüne taşır: 0-255 arası CV_32FC3.
+    void view(const Photo& p, double scale, const cv::Rect& box, Mat& image, Mat& valid) const {
+        Mat mx(box.size(), CV_32F), my(box.size(), CV_32F);
+        valid.create(box.size(), CV_8U);
+        for (int y = 0; y < box.height; y++)
+            map_row(p, lens_, (box.x + 0.5) / scale - 0.5, (box.y + y + 0.5) / scale - 0.5, 1 / scale, box.width,
+                    mx.ptr<float>(y), my.ptr<float>(y), valid.ptr(y));
+        // Kaynağı önce küçük tuvalin ölçeğine indir ki örnekleme titreşmesin.
+        const double shrink = std::clamp(std::sqrt(double(cv::countNonZero(valid)) / (double(p.width) * p.height)), 1e-3, 1.0);
+        Mat small;
+        cv::resize(p.pixels->view, small, {}, shrink, shrink, cv::INTER_AREA);
+        small.convertTo(small, CV_32F, small.depth() == CV_16U ? 1 / 257.0 : 1.0);
+        const double sx = double(small.cols) / p.width, sy = double(small.rows) / p.height;
+        cv::remap(small, image, (mx + 0.5) * sx - 0.5, (my + 0.5) * sy - 0.5, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+        image.setTo(cv::Scalar::all(0), valid == 0);
+    }
+
+    // Kaba hizalamadan sonra kalan kaymayı ölçer; fotoğrafları örtüştükleri yerde birbirine uyacak biçimde esnetir.
+    void bend(const std::vector<Match>& matches) {
+        const double scale = std::min(1.0, std::sqrt(kFlowPixels / (double(info_.width) * info_.height)));
+        const cv::Size size(std::max(1, int(std::ceil(info_.width * scale))), std::max(1, int(std::ceil(info_.height * scale))));
+        const Matx33d to_canvas = to_reference_.inv();
+        const auto locate = [&](const Photo& p, Point2d pixel) {
+            const Point2d c = apply(to_canvas, apply(p.pose, lens_.undistort(p.normalize(pixel))));
+            return cv::Point2f((c + Point2d(0.5, 0.5)) * scale - Point2d(0.5, 0.5));
+        };
+        std::vector<ElasticPair> pairs;
+        std::vector<float> lengths{0};
+        for (const Match& m : matches) {
+            ElasticPair pair{m.a, m.b, {}, {}};
+            for (size_t i = 0; i < m.size(); i++) {
+                pair.p.push_back(locate(photos_[size_t(m.a)], m.p[i]));
+                pair.q.push_back(locate(photos_[size_t(m.b)], m.q[i]));
+                lengths.push_back(float(cv::norm(pair.q.back() - pair.p.back())));
+            }
+            pairs.push_back(std::move(pair));
+        }
+        std::sort(lengths.begin(), lengths.end());
+        const int margin = int(std::min(lengths[lengths.size() * 98 / 100] * 1.3f, float(size.width + size.height) / 12)) + 16;
+
+        std::vector<ElasticLayer> layers(photos_.size());
+        parallel(int(photos_.size()), [&](int i) {
+            const Photo& p = photos_[size_t(i)];
+            ElasticLayer& l = layers[size_t(i)];
+            const cv::Point a(int(p.box.x * scale) - margin, int(p.box.y * scale) - margin);
+            const cv::Point b(int(p.box.br().x * scale) + margin + 1, int(p.box.br().y * scale) + margin + 1);
+            l.box = cv::Rect(a, b) & cv::Rect({0, 0}, size);
+            Mat image;
+            view(p, scale, l.box, image, l.covered);
+            cv::cvtColor(image, image, cv::COLOR_RGB2GRAY);
+            image.convertTo(l.gray, CV_8U);
+        });
+        const std::vector<ElasticField> fields = elastic_fields(layers, pairs, size);
+        const int wide = int(std::ceil(margin / scale)), low = int(std::ceil(wide * low_));
+        for (size_t i = 0; i < photos_.size(); i++) {
+            Photo& p = photos_[i];
+            fields[i].shift.convertTo(p.shift, CV_32F, 1 / scale);
+            p.harsh = fields[i].harsh;
+            p.shift_box = layers[i].box;
+            p.shift_scale = scale;
+            const auto grow = [](cv::Rect r, int by, cv::Size limit) {
+                return cv::Rect(r.x - by, r.y - by, r.width + 2 * by, r.height + 2 * by) & cv::Rect({0, 0}, limit);
+            };
+            p.box = grow(p.box, wide, {info_.width, info_.height});
+            p.low_box = grow(p.low_box, low, {low_width(), low_height()});
+        }
+    }
+
+    // Kayma haritasıyla aynı ızgaradaki bir haritayı `scale` ölçekli tuvalin corner'dan başlayan bölümüne taşır.
+    static Mat on_flow(const Photo& p, const Mat& map, double scale, cv::Point corner, cv::Size size) {
+        Mat mx(size, CV_32F), my(size, CV_32F), out;
+        for (int y = 0; y < size.height; y++)
+            for (int x = 0; x < size.width; x++) {
+                mx.at<float>(y, x) = float((corner.x + x + 0.5) / scale * p.shift_scale - 0.5 - p.shift_box.x);
+                my.at<float>(y, x) = float((corner.y + y + 0.5) / scale * p.shift_scale - 0.5 - p.shift_box.y);
+            }
+        cv::remap(map, out, mx, my, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+        return out;
+    }
+
+    // masks: dikiş ölçeğinde her fotoğrafın payı. Dikişten uzakta esnemeyi en yumuşak devamıyla değiştirir.
+    void relax(const std::vector<Mat>& masks, const std::vector<cv::Point>& corners, cv::Size size) {
+        parallel(int(photos_.size()), [&](int index) {
+            const size_t i = size_t(index);
+            Photo& p = photos_[i];
+            // Bu fotoğrafın payı ile ötekilerinki arasındaki sınır
+            Mat mine = Mat::zeros(size, CV_8U), others = Mat::zeros(size, CV_8U);
+            for (size_t k = 0; k < masks.size(); k++) {
+                const cv::Rect box = cv::Rect(corners[k], masks[k].size()) & cv::Rect({0, 0}, size);
+                (k == i ? mine : others)(box) |= masks[k](box - corners[k]);
+            }
+            const Mat wide = Mat::ones(5, 5, CV_8U);
+            cv::dilate(mine, mine, wide);
+            cv::dilate(others, others, wide);
+            const Mat border = mine & others;
+            if (!cv::countNonZero(border)) return;
+            Mat distance;
+            cv::distanceTransform(border == 0, distance, cv::DIST_L2, 5);
+            // Karıştırma dikişin 64 piksel çevresine yayılır; orada esneme aynen kalmalı.
+            const double scale = double(size.width) / info_.width;
+            const float keep = float(64 * scale + 3), fade = float(0.02 * (size.width + size.height));
+            Mat near(p.shift.size(), CV_32F), mx(near.size(), CV_32F), my(near.size(), CV_32F);
+            for (int y = 0; y < near.rows; y++)
+                for (int x = 0; x < near.cols; x++) {
+                    mx.at<float>(y, x) = float((p.shift_box.x + x + 0.5) / p.shift_scale * scale - 0.5);
+                    my.at<float>(y, x) = float((p.shift_box.y + y + 0.5) / p.shift_scale * scale - 0.5);
+                }
+            cv::remap(distance, near, mx, my, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+            for (int y = 0; y < near.rows; y++)
+                for (int x = 0; x < near.cols; x++) {
+                    float& v = near.at<float>(y, x);
+                    const float d = std::max(0.f, v - keep) / fade;
+                    v = std::exp(-d * d);
+                    if (v < 1e-4f) v = 0;
+                }
+            p.shift = relax_field(p.shift, near);
+        });
+    }
+
     // Küçük tuvalde ışığı eşitler, dikiş yolunu bulur, önizlemeyi ve kırpma alanını hazırlar.
     template <class Report>
     void compose(const Report& report) {
         const size_t n = photos_.size();
         std::vector<Mat> image(n), valid(n), feather(n);
-        parallel(int(n), [&](int index) {
-            const size_t i = size_t(index);
-            const Photo& p = photos_[i];
-            const cv::Rect box = p.low_box;
-            Mat mx(box.size(), CV_32F), my(box.size(), CV_32F);
-            valid[i].create(box.size(), CV_8U);
-            for (int y = 0; y < box.height; y++)
-                map_row(p, lens_, (box.x + 0.5) / low_ - 0.5, (box.y + y + 0.5) / low_ - 0.5, 1 / low_, box.width,
-                        mx.ptr<float>(y), my.ptr<float>(y), valid[i].ptr(y));
-            // Kaynağı önce küçük tuvalin ölçeğine indir ki örnekleme titreşmesin.
-            const double shrink = std::clamp(std::sqrt(double(cv::countNonZero(valid[i])) / (double(p.width) * p.height)), 1e-3, 1.0);
-            Mat small;
-            cv::resize(p.pixels->view, small, {}, shrink, shrink, cv::INTER_AREA);
-            small.convertTo(small, CV_32F, small.depth() == CV_16U ? 1 / 257.0 : 1.0);
-            const double sx = double(small.cols) / p.width, sy = double(small.rows) / p.height;
-            cv::remap(small, image[i], (mx + 0.5) * sx - 0.5, (my + 0.5) * sy - 0.5, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
-            image[i].setTo(cv::Scalar::all(0), valid[i] == 0);
-            Mat padded;
-            cv::copyMakeBorder(valid[i], padded, 1, 1, 1, 1, cv::BORDER_CONSTANT, 0);
-            cv::distanceTransform(padded, padded, cv::DIST_L2, 5);
-            feather[i] = padded(cv::Rect(1, 1, box.width, box.height)).clone();
-        });
-        report(88);
-        equalize(image, valid, feather);
+        const auto look = [&] {
+            parallel(int(n), [&](int index) {
+                const size_t i = size_t(index);
+                const cv::Rect box = photos_[i].low_box;
+                view(photos_[i], low_, box, image[i], valid[i]);
+                Mat padded;
+                cv::copyMakeBorder(valid[i], padded, 1, 1, 1, 1, cv::BORDER_CONSTANT, 0);
+                cv::distanceTransform(padded, padded, cv::DIST_L2, 5);
+                feather[i] = padded(cv::Rect(1, 1, box.width, box.height)).clone();
+            });
+            equalize(image, valid, feather);
+        };
+        look();
         report(91);
 
         const double seam = std::min(1.0, std::sqrt(kSeamPixels / (double(low_width()) * low_height())));
-        std::vector<Mat> sources(n), masks(n);
+        std::vector<Mat> sources(n), masks(n), harsh(n);
         std::vector<cv::Point> corners(n);
         for (size_t i = 0; i < n; i++) {
             const cv::Rect& box = photos_[i].low_box;
@@ -972,9 +1372,17 @@ private:
             Mat mask;
             cv::resize(valid[i], mask, size, 0, 0, cv::INTER_AREA);
             Mat(mask == 255).copyTo(masks[i]);
+            if (!photos_[i].harsh.empty()) harsh[i] = on_flow(photos_[i], photos_[i].harsh, seam * low_, corners[i], size);
         }
         for (size_t i = 0; i < n; i++)
-            for (size_t j = i + 1; j < n; j++) cut_seam(sources[i], sources[j], corners[i], corners[j], masks[i], masks[j]);
+            for (size_t j = i + 1; j < n; j++) cut_seam(sources[i], sources[j], corners[i], corners[j], masks[i], masks[j], harsh[i], harsh[j]);
+        if (!photos_[0].shift.empty()) {
+            // Dikişin yeri belli oldu: esneme yalnızca orada kalsın, sonra her şeye son hâliyle yeniden bakılsın.
+            report(95);
+            for (Photo& p : photos_) p.harsh.release();
+            relax(masks, corners, {cvRound(low_width() * seam) + 1, cvRound(low_height() * seam) + 1});
+            look();
+        }
         report(98);
 
         const cv::Size size(low_width(), low_height());
@@ -1218,8 +1626,8 @@ private:
 }  // namespace
 
 std::unique_ptr<Stitcher> Stitcher::align(const std::vector<Reader>& files, const std::string& cache_dir,
-                                          const Progress& progress) {
-    return std::make_unique<Panorama>(files, cache_dir, progress);
+                                          const Progress& progress, bool elastic) {
+    return std::make_unique<Panorama>(files, cache_dir, progress, elastic);
 }
 
 }  // namespace engine

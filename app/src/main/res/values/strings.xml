@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">HEIF Birleştirici</string>
+    <string name="folder">HEIF Birleştirici</string>
     <string name="from_gallery">Galeriden ekle</string>
     <string name="from_files">Dosyalardan ekle</string>
     <string name="empty_title">Birleştirilecek fotoğrafları ekleyin</string>
@@ -16,6 +17,7 @@
     <string name="align_good">Hizalama: çok iyi (ortalama kayma %1$s piksel)</string>
     <string name="align_fair">Hizalama: iyi (ortalama kayma %1$s piksel)</string>
     <string name="align_poor">Hizalama zayıf (ortalama kayma %1$s piksel). Nesne derinlikliyse ya da çekim sırasında yerinizde döndüyseniz dikiş yerleri görünebilir.</string>
+    <string name="align_bent">Ortak yerler bulundu; fotoğraflar birbirine uyacak biçimde esnetildi.</string>
     <string name="gpu_share">İşin %%%1$d’i GPU’da yapıldı</string>
     <string name="error_no_overlap">Şu fotoğraflar ötekilerle yeterince örtüşmüyor: %1$s. Çıkarın ya da arayı dolduran bir kare ekleyin.</string>
     <string name="error_tilted">Fotoğraflar arasındaki açı ya da uzaklık farkı çok büyük; tek düzleme oturtulamadı.</string>

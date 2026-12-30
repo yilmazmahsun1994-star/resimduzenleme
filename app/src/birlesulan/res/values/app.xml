@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BirleşUlan</string>
+    <string name="folder">BirleşUlan</string>
+    <color name="icon_background">#B23A2E</color>
+    <string name="seamless_hint">Örtüşen fotoğraflardaki ortak yerler bulunur; fotoğraflar birbirine oturacak biçimde eğilip bükülerek tek görsel yapılır. Kusursuz çekim gerekmez, sıralama önemli değildir.\n\n• Komşu kareler en az üçte bir örtüşsün; örtüşme arttıkça sonuç güzelleşir.\n• Masa üstü, raf, oda gibi derinliği olan sahneler de olur.\n• Çekim sırasında nesneler kıpırdamasın.</string>
+    <string name="align">Birleştir ve önizle</string>
+    <string name="aligning">Ortak yerler aranıyor… %%%1$d</string>
+    <string name="merge">Tam boyutta kaydet</string>
+    <string name="error_tilted">Fotoğraflar arasındaki açı ya da uzaklık farkı çok büyük. Arayı dolduran bir kare ekleyin.</string>
+</resources>

@@ -15,6 +15,8 @@ class Stitch private constructor(private var handle: Long) : AutoCloseable {
     val bits: Int
     /** Örtüşen noktalar arasındaki ortalama kayma, piksel. */
     val error: Double
+    /** Fotoğraflar, derinlik farkını kapatmak için esnetildi; [error] bu durumda anlamsızdır. */
+    val bent: Boolean
     val preview: Bitmap
 
     init {
@@ -23,6 +25,7 @@ class Stitch private constructor(private var handle: Long) : AutoCloseable {
         inner = Place(v[2], v[3], v[4], v[5])
         bits = v[6]
         error = v[9] / 1000.0
+        bent = v[10] != 0
         preview = Bitmap.createBitmap(v[7], v[8], Bitmap.Config.ARGB_8888)
         preview.copyPixelsFromBuffer(ByteBuffer.wrap(nativePreview(handle)))
     }
@@ -57,9 +60,9 @@ class Stitch private constructor(private var handle: Long) : AutoCloseable {
         }
 
         fun align(files: List<ParcelFileDescriptor>, cacheDir: String, progress: Engine.Progress): Stitch =
-            Stitch(nativeAlign(files.map { it.fd }.toIntArray(), cacheDir, progress))
+            Stitch(nativeAlign(files.map { it.fd }.toIntArray(), cacheDir, BuildConfig.ELASTIC, progress))
 
         @JvmStatic
-        private external fun nativeAlign(fds: IntArray, cacheDir: String, progress: Engine.Progress): Long
+        private external fun nativeAlign(fds: IntArray, cacheDir: String, elastic: Boolean, progress: Engine.Progress): Long
     }
 }

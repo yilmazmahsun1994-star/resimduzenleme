@@ -317,6 +317,7 @@ private fun StitchOptions(model: MergeViewModel, enabled: Boolean) {
             return@Column
         }
         val (text, color) = when {
+            stitch.bent -> R.string.align_bent to MaterialTheme.colorScheme.primary
             stitch.error < 0.7 -> R.string.align_good to MaterialTheme.colorScheme.primary
             stitch.error < 2 -> R.string.align_fair to muted
             else -> R.string.align_poor to MaterialTheme.colorScheme.error

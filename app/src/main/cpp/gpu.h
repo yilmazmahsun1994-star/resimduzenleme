@@ -19,6 +19,9 @@ struct GpuPhoto {
     cv::Matx33d from_canvas;
     cv::Point2d center;
     double half;
+    const cv::Mat* shift;  // CV_32FC2, tuval pikseli cinsinden esneme; boş olabilir (elastic.h)
+    cv::Rect shift_box;
+    double shift_scale;    // tuval -> esneme haritası
 };
 
 struct GpuSettings {
