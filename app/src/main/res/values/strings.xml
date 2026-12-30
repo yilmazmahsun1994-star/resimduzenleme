@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HEIF Birleştirici</string>
+    <string name="from_gallery">Galeriden ekle</string>
+    <string name="from_files">Dosyalardan ekle</string>
+    <string name="empty_title">Birleştirilecek fotoğrafları ekleyin</string>
+    <string name="empty_body">En az iki HEIC/HEIF fotoğraf seçin. Galeri’de fotoğrafları seçip “Paylaş” ile de gönderebilirsiniz.</string>
+    <string name="side_by_side">Yan yana</string>
+    <string name="stacked">Üst üste</string>
+    <string name="sizes_differ">Fotoğrafların boyutları farklı</string>
+    <string name="fit_original">1:1 bırak</string>
+    <string name="fit_enlarge">Küçüğü büyüt</string>
+    <string name="fit_original_note">Her piksel olduğu gibi kalır. Kısa kalan fotoğrafın çevresi seçtiğiniz renkle dolar.</string>
+    <string name="fit_enlarge_note">Küçük kalan fotoğraf en büyüğe eşitlenir. Piksel atılmaz, ama büyütme yeni ayrıntı da eklemez.</string>
+    <string name="gap_white">Beyaz boşluk</string>
+    <string name="gap_black">Siyah boşluk</string>
+    <string name="output_facts">%1$s × %2$s piksel · %3$s MP · %4$d bit PNG</string>
+    <string name="photo_facts">%1$d × %2$d · %3$d bit · %4$s</string>
+    <string name="reading">Okunuyor…</string>
+    <string name="mixed_colors">Fotoğrafların renk profilleri farklı. Sonuç ilk fotoğrafın profilini (%1$s) taşır; diğerlerinin renkleri biraz kayabilir.</string>
+    <string name="merge">Birleştir ve kaydet</string>
+    <string name="cancel">İptal</string>
+    <string name="merging">Birleştiriliyor… %%%1$d</string>
+    <string name="saved">Galeriye kaydedildi: %1$s MB</string>
+    <string name="open">Aç</string>
+    <string name="share">Paylaş</string>
+    <string name="move_back">%1$s: öne al</string>
+    <string name="move_forward">%1$s: sona al</string>
+    <string name="remove">%1$s: çıkar</string>
+    <string name="preview">Birleşik görselin önizlemesi</string>
+    <string name="error_not_heif">HEIF/HEIC biçiminde değil</string>
+    <string name="error_jpeg">Bu dosya JPEG. Kamera ayarlarında HEIF/“yüksek verimlilik” açık olmalı.</string>
+    <string name="error_decode">Dosya bozuk ya da desteklenmiyor</string>
+    <string name="error_memory">Telefonun belleği yetmedi. Daha az fotoğrafla deneyin.</string>
+    <string name="error_io">Okunamadı ya da kaydedilemedi. Boş depolama alanını denetleyin.</string>
+    <string name="error_no_viewer">Bu görseli açacak bir uygulama bulunamadı.</string>
+</resources>
