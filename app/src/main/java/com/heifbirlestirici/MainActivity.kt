@@ -52,6 +52,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -154,20 +155,26 @@ private fun Screen(model: MergeViewModel, onView: (Uri) -> Unit, onShare: (Uri) 
     val idle = model.progress == null
     val infos = model.photos.mapNotNull { it.info }
     val plan = layout(infos, model.direction, model.fit)
+    val outputSize: Sized? = if (model.seamless) model.stitchArea else Place(0, 0, plan.width, plan.height)
     // Önizleme listenin başına sonradan eklenir; eklenince görünür olsun.
     val list = rememberLazyListState()
     val previewing = infos.size > 1
-    LaunchedEffect(previewing) { list.scrollToItem(0) }
+    LaunchedEffect(previewing, model.stitch) { list.scrollToItem(0) }
     Scaffold(
         topBar = { CenterAlignedTopAppBar(title = { Text(stringResource(R.string.app_name)) }) },
-        bottomBar = { if (model.photos.isNotEmpty()) BottomBar(model, plan.takeIf { previewing }, onView, onShare) },
+        bottomBar = { if (model.photos.isNotEmpty()) BottomBar(model, outputSize.takeIf { previewing }, onView, onShare) },
     ) { insets ->
         LazyColumn(
             Modifier.fillMaxSize().padding(insets).padding(horizontal = 16.dp), state = list,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (previewing) {
-                item("preview") { Preview(infos, plan, model.background) }
+                item("preview") {
+                    val stitch = model.stitch
+                    val area = model.stitchArea
+                    if (!model.seamless) Preview(infos, plan, model.background)
+                    else if (stitch != null && area != null) StitchPreview(stitch, area, model.background)
+                }
                 item("options") { Options(model, infos, idle) }
             } else if (model.photos.isEmpty()) {
                 item("empty") { Empty() }
@@ -239,6 +246,34 @@ private fun Preview(infos: List<PhotoInfo>, plan: Plan, background: Int) {
 }
 
 @Composable
+private fun StitchPreview(stitch: Stitch, area: Place, background: Int) {
+    val description = stringResource(R.string.preview)
+    val image = remember(stitch) { stitch.preview.asImageBitmap() }
+    Canvas(
+        Modifier.fillMaxWidth().height(260.dp).clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant).padding(10.dp)
+            .semantics { contentDescription = description },
+    ) {
+        val scale = min(size.width / area.width, size.height / area.height)
+        val shown = IntSize(max(1, (area.width * scale).roundToInt()), max(1, (area.height * scale).roundToInt()))
+        val corner = IntOffset(((size.width - shown.width) / 2).roundToInt(), ((size.height - shown.height) / 2).roundToInt())
+        drawRect(Color(0xFF000000 or background.toLong()), Offset(corner.x.toFloat(), corner.y.toFloat()), Size(shown.width.toFloat(), shown.height.toFloat()))
+        // Önizleme bütün tuvali kapsar; kırpılan bölüm oranla bulunur.
+        val sx = image.width.toFloat() / stitch.full.width
+        val sy = image.height.toFloat() / stitch.full.height
+        val from = IntOffset((area.x * sx).roundToInt(), (area.y * sy).roundToInt())
+        drawImage(
+            image, from,
+            IntSize(
+                (area.width * sx).roundToInt().coerceIn(1, image.width - from.x),
+                (area.height * sy).roundToInt().coerceIn(1, image.height - from.y),
+            ),
+            corner, shown, filterQuality = FilterQuality.Medium,
+        )
+    }
+}
+
+@Composable
 private fun <T> Choice(options: List<Pair<T, Int>>, selected: T, enabled: Boolean, onSelect: (T) -> Unit) {
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
         options.forEachIndexed { i, (value, label) ->
@@ -252,12 +287,58 @@ private fun <T> Choice(options: List<Pair<T, Int>>, selected: T, enabled: Boolea
 
 @Composable
 private fun Options(model: MergeViewModel, infos: List<PhotoInfo>, enabled: Boolean) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        val modes = listOf(Direction.HORIZONTAL to R.string.side_by_side, Direction.VERTICAL to R.string.stacked)
+        if (BuildConfig.SEAMLESS) {
+            // null: dikişsiz
+            Choice(listOf<Pair<Direction?, Int>>(null to R.string.seamless) + modes, model.direction.takeUnless { model.seamless }, enabled) {
+                if (it == null) model.chooseSeamless() else model.choose(it)
+            }
+        } else {
+            Choice(modes, model.direction, enabled, model::choose)
+        }
+        if (model.seamless) StitchOptions(model, enabled) else FitOptions(model, infos, enabled)
+        if (infos.distinctBy { it.colorKey }.size > 1) {
+            Text(
+                stringResource(R.string.mixed_colors, infos.first().colorLabel),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StitchOptions(model: MergeViewModel, enabled: Boolean) {
+    val stitch = model.stitch
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Choice(
-            listOf(Direction.HORIZONTAL to R.string.side_by_side, Direction.VERTICAL to R.string.stacked),
-            model.direction, enabled, model::choose,
-        )
+        if (stitch == null) {
+            Text(stringResource(R.string.seamless_hint), style = MaterialTheme.typography.bodySmall, color = muted)
+            return@Column
+        }
+        val (text, color) = when {
+            stitch.error < 0.7 -> R.string.align_good to MaterialTheme.colorScheme.primary
+            stitch.error < 2 -> R.string.align_fair to muted
+            else -> R.string.align_poor to MaterialTheme.colorScheme.error
+        }
+        Text(stringResource(text, format(stitch.error, 2)), style = MaterialTheme.typography.bodySmall, color = color)
+        if (stitch.inner != stitch.full) {
+            Choice(listOf(false to R.string.keep_all, true to R.string.crop_edges), model.cropped, enabled, model::crop)
+            if (!model.cropped) Gap(model, enabled)
+        }
+    }
+}
+
+@Composable
+private fun Gap(model: MergeViewModel, enabled: Boolean) = Choice(
+    listOf(0xFFFFFF to R.string.gap_white, 0x000000 to R.string.gap_black),
+    model.background, enabled, model::chooseBackground,
+)
+
+@Composable
+private fun FitOptions(model: MergeViewModel, infos: List<PhotoInfo>, enabled: Boolean) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         val sides = infos.map { if (model.direction == Direction.HORIZONTAL) it.height else it.width }
         if (sides.distinct().size > 1) {
             Text(stringResource(R.string.sizes_differ), Modifier.padding(top = 6.dp), style = MaterialTheme.typography.titleSmall)
@@ -265,21 +346,10 @@ private fun Options(model: MergeViewModel, infos: List<PhotoInfo>, enabled: Bool
                 listOf(Fit.ORIGINAL to R.string.fit_original, Fit.ENLARGE to R.string.fit_enlarge),
                 model.fit, enabled, model::choose,
             )
-            if (model.fit == Fit.ORIGINAL) {
-                Choice(
-                    listOf(0xFFFFFF to R.string.gap_white, 0x000000 to R.string.gap_black),
-                    model.background, enabled, model::chooseBackground,
-                )
-            }
+            if (model.fit == Fit.ORIGINAL) Gap(model, enabled)
             Text(
                 stringResource(if (model.fit == Fit.ORIGINAL) R.string.fit_original_note else R.string.fit_enlarge_note),
                 style = MaterialTheme.typography.bodySmall, color = muted,
-            )
-        }
-        if (infos.distinctBy { it.colorKey }.size > 1) {
-            Text(
-                stringResource(R.string.mixed_colors, infos.first().colorLabel),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
             )
         }
     }
@@ -322,29 +392,32 @@ private fun Tool(symbol: String, description: String, enabled: Boolean, onClick:
 }
 
 @Composable
-private fun BottomBar(model: MergeViewModel, plan: Plan?, onView: (Uri) -> Unit, onShare: (Uri) -> Unit) {
+private fun BottomBar(model: MergeViewModel, output: Sized?, onView: (Uri) -> Unit, onShare: (Uri) -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surface) {
         Column(Modifier.navigationBarsPadding()) {
             HorizontalDivider()
             Column(Modifier.padding(16.dp, 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val progress = model.progress
                 val saved = model.saved
-                if (plan != null) {
+                if (output != null) {
                     val depth = if (model.photos.any { (it.info?.bits ?: 8) > 8 }) 16 else 8
                     Text(
                         stringResource(
-                            R.string.output_facts, format(plan.width), format(plan.height),
-                            format(plan.width.toDouble() * plan.height / 1e6, 1), depth,
+                            R.string.output_facts, format(output.width), format(output.height),
+                            format(output.width.toDouble() * output.height / 1e6, 1), depth,
                         ),
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
-                model.error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+                model.error?.let { Text(stringResource(it, model.errorDetail), color = MaterialTheme.colorScheme.error) }
                 when {
                     progress != null -> {
                         LinearProgressIndicator({ progress / 100f }, Modifier.fillMaxWidth())
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(stringResource(R.string.merging, progress), Modifier.weight(1f))
+                            Text(
+                                stringResource(if (model.work == Work.ALIGN) R.string.aligning else R.string.merging, progress),
+                                Modifier.weight(1f),
+                            )
                             TextButton(model::cancel) { Text(stringResource(R.string.cancel)) }
                         }
                     }
@@ -353,13 +426,19 @@ private fun BottomBar(model: MergeViewModel, plan: Plan?, onView: (Uri) -> Unit,
                             stringResource(R.string.saved, format(saved.bytes / 1e6, 1)),
                             color = MaterialTheme.colorScheme.primary,
                         )
+                        if (saved.gpuShare > 0) {
+                            Text(
+                                stringResource(R.string.gpu_share, saved.gpuShare),
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button({ onView(saved.uri) }, Modifier.weight(1f)) { Text(stringResource(R.string.open)) }
                             OutlinedButton({ onShare(saved.uri) }, Modifier.weight(1f)) { Text(stringResource(R.string.share)) }
                         }
                     }
                     else -> Button(model::merge, Modifier.fillMaxWidth(), enabled = model.ready) {
-                        Text(stringResource(R.string.merge))
+                        Text(stringResource(if (model.seamless && model.stitch == null) R.string.align else R.string.merge))
                     }
                 }
             }

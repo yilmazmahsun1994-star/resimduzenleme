@@ -10,7 +10,8 @@
 
 namespace engine {
 
-enum class ErrorCode : int { NotHeif = 1, Jpeg = 2, Decode = 3, Memory = 4, Io = 5, Cancelled = 6 };
+enum class ErrorCode : int { NotHeif = 1, Jpeg = 2, Decode = 3, Memory = 4, Io = 5, Cancelled = 6,
+                              NoOverlap = 7, Tilted = 8 };  // son ikisi: dikişsiz birleştirme
 
 struct Error : std::runtime_error {
     ErrorCode code;
@@ -43,6 +44,7 @@ using Sink = std::function<void(const void*, size_t)>;
 using Progress = std::function<bool(int percent)>;  // false: iptal
 
 Info probe(const Bytes& file);
+uint64_t decode_cost(const Info& info);  // decode() sırasında gereken yaklaşık bellek (bayt)
 Image decode(const Bytes& file);
 Image enlarge(Image image, int width, int height);
 std::string color_label(const Color& color);

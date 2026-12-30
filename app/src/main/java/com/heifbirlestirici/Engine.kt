@@ -13,6 +13,8 @@ class EngineException(val code: Int, detail: String) : Exception(detail) {
         const val MEMORY = 4
         const val IO = 5
         const val CANCELLED = 6
+        const val NO_OVERLAP = 7
+        const val TILTED = 8
     }
 }
 

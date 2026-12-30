@@ -16,15 +16,37 @@ android {
         versionCode = 1
         versionName = "1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         externalNativeBuild {
             cmake {
                 // Hata ayıklama derlemesinde de hızlı çözüm için motor her zaman iyileştirilmiş derlenir.
-                arguments += listOf("-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release")
+                arguments += "-DCMAKE_BUILD_TYPE=Release"
                 targets += "heifmerge"
             }
         }
     }
+
+    // Aynı koddan iki ayrı uygulama:
+    //   temel    – HEIF Birleştirici: yan yana / üst üste
+    //   dikissiz – Dikişsiz Birleştirici: bunlara ek olarak örtüşen parça fotoğrafları hizalar (OpenCV ile)
+    flavorDimensions += "uygulama"
+    productFlavors {
+        create("temel") {
+            dimension = "uygulama"
+            buildConfigField("boolean", "SEAMLESS", "false")
+            ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+            externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_static", "-DWITH_STITCH=OFF") } }
+        }
+        create("dikissiz") {
+            dimension = "uygulama"
+            applicationIdSuffix = ".dikissiz"
+            buildConfigField("boolean", "SEAMLESS", "true")
+            // OpenCV mimari başına onlarca MB: APK yalnızca telefonları kapsar. Emülatör için: -Pabi=x86_64
+            ndk { abiFilters += (findProperty("abi") as String? ?: "arm64-v8a,armeabi-v7a").split(",") }
+            // OpenCV, C++ kitaplığını paylaşımlı kullanıyor; aynı kopyayı kullanmak zorunlu.
+            externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_shared", "-DWITH_STITCH=ON") } }
+        }
+    }
+    packaging { jniLibs { pickFirsts += "**/libc++_shared.so" } }
 
     externalNativeBuild {
         cmake {
@@ -47,8 +69,18 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+        prefab = true
+    }
     sourceSets["androidTest"].assets.srcDir(rootProject.file("tests/fixtures"))
+    sourceSets["androidTestDikissiz"].assets.srcDir(rootProject.file("tests/stitch_fixtures"))
+}
+
+androidComponents {
+    // Yerel kitaplıklar APK içinde sıkıştırılır: dikişsiz uygulamanın indirmesi yarıya iner.
+    onVariants(selector().withFlavor("uygulama" to "dikissiz")) { it.packaging.jniLibs.useLegacyPackaging.set(true) }
 }
 
 kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 } }
@@ -58,6 +90,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.4")
+    "dikissizImplementation"("org.opencv:opencv:4.12.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")

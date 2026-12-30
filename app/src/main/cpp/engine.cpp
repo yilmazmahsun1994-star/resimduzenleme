@@ -1,7 +1,8 @@
 #include "engine.h"
+#include "parallel.h"
+#include "png_writer.h"
 
 #include <libheif/heif.h>
-#include <zlib.h>
 
 #include <algorithm>
 #include <cmath>
@@ -56,6 +57,8 @@ Source open(const Bytes& file) {
 
     Source s;
     s.context.reset(heif_context_alloc());
+    // Telefon fotoğrafları 512x512'lik karolardan oluşur; karolar bütün çekirdeklerde çözülür.
+    heif_context_set_max_decoding_threads(s.context.get(), cores());
     check(heif_context_read_from_memory_without_copy(s.context.get(), file.data(), file.size(), nullptr));
     heif_image_handle* handle = nullptr;
     check(heif_context_get_primary_image_handle(s.context.get(), &handle));
@@ -110,144 +113,40 @@ template <class T>
 std::vector<T> enlarge_pixels(const std::vector<T>& src, int w, int h, int W, int H, float max) {
     std::vector<T> out(size_t(W) * H * 3);
     const auto tx = lanczos(w, W), ty = lanczos(h, H);
-    std::map<int, std::vector<float>> rows;  // yatayda büyütülmüş son birkaç satır
-    const auto row = [&](int y) -> const float* {
-        auto [it, fresh] = rows.try_emplace(y);
-        if (fresh) {
-            it->second.resize(size_t(W) * 3);
-            const T* s = src.data() + size_t(y) * w * 3;
-            for (int x = 0; x < W; x++)
-                for (int c = 0; c < 3; c++) {
-                    float v = 0;
-                    for (int k = 0; k < 6; k++) v += s[size_t(tx[x].index[k]) * 3 + c] * tx[x].weight[k];
-                    it->second[size_t(x) * 3 + c] = v;
-                }
+    constexpr int strip = 64;
+    parallel((H + strip - 1) / strip, [&](int part) {
+        std::map<int, std::vector<float>> rows;  // yatayda büyütülmüş son birkaç satır
+        const auto row = [&](int y) -> const float* {
+            auto [it, fresh] = rows.try_emplace(y);
+            if (fresh) {
+                it->second.resize(size_t(W) * 3);
+                const T* s = src.data() + size_t(y) * w * 3;
+                for (int x = 0; x < W; x++)
+                    for (int c = 0; c < 3; c++) {
+                        float v = 0;
+                        for (int k = 0; k < 6; k++) v += s[size_t(tx[x].index[k]) * 3 + c] * tx[x].weight[k];
+                        it->second[size_t(x) * 3 + c] = v;
+                    }
+            }
+            return it->second.data();
+        };
+        for (int y = part * strip; y < std::min(H, (part + 1) * strip); y++) {
+            const Taps& t = ty[y];
+            rows.erase(rows.begin(), rows.lower_bound(t.index[0]));
+            const float* r[6];
+            for (int k = 0; k < 6; k++) r[k] = row(t.index[k]);
+            T* o = out.data() + size_t(y) * W * 3;
+            for (size_t i = 0; i < size_t(W) * 3; i++) {
+                float v = 0;
+                for (int k = 0; k < 6; k++) v += r[k][i] * t.weight[k];
+                o[i] = static_cast<T>(std::clamp(v, 0.f, max) + 0.5f);
+            }
         }
-        return it->second.data();
-    };
-    for (int y = 0; y < H; y++) {
-        const Taps& t = ty[y];
-        rows.erase(rows.begin(), rows.lower_bound(t.index[0]));
-        const float* r[6];
-        for (int k = 0; k < 6; k++) r[k] = row(t.index[k]);
-        T* o = out.data() + size_t(y) * W * 3;
-        for (size_t i = 0; i < size_t(W) * 3; i++) {
-            float v = 0;
-            for (int k = 0; k < 6; k++) v += r[k][i] * t.weight[k];
-            o[i] = static_cast<T>(std::clamp(v, 0.f, max) + 0.5f);
-        }
-    }
+    });
     return out;
 }
 
-// ------------------------------------------------------------------ PNG
-
-class PngWriter {
-public:
-    PngWriter(const Sink& sink, int width, int height, bool deep, int bits, const Color& color)
-        : sink_(sink), bpp_(deep ? 6 : 3), row_bytes_(size_t(width) * bpp_), prev_(row_bytes_), out_(1 << 20) {
-        for (int f = 0; f < 5; f++) { lines_[f].resize(row_bytes_ + 1); lines_[f][0] = uint8_t(f); }
-        sink_("\x89PNG\r\n\x1a\n", 8);
-        uint8_t header[13] = {};
-        put32(header, uint32_t(width));
-        put32(header + 4, uint32_t(height));
-        header[8] = deep ? 16 : 8;
-        header[9] = 2;  // RGB
-        chunk("IHDR", header, sizeof header);
-        if (deep) {
-            const uint8_t depth[3] = {uint8_t(bits), uint8_t(bits), uint8_t(bits)};
-            chunk("sBIT", depth, 3);
-        }
-        if (!color.icc.empty()) {
-            uLongf size = compressBound(color.icc.size());
-            Bytes data(5 + size);
-            std::memcpy(data.data(), "ICC\0\0", 5);
-            if (compress(data.data() + 5, &size, color.icc.data(), color.icc.size()) != Z_OK)
-                throw std::bad_alloc();
-            chunk("iCCP", data.data(), 5 + size);
-        } else if (color.primaries) {
-            const uint8_t cicp[4] = {uint8_t(color.primaries), uint8_t(color.transfer), 0, 1};
-            chunk("cICP", cicp, 4);
-        } else {
-            const uint8_t intent = 0;
-            chunk("sRGB", &intent, 1);
-        }
-        if (deflateInit(&zip_, 6) != Z_OK) throw std::bad_alloc();
-        zip_.next_out = out_.data();
-        zip_.avail_out = uInt(out_.size());
-    }
-    ~PngWriter() { deflateEnd(&zip_); }
-    PngWriter(const PngWriter&) = delete;
-    PngWriter& operator=(const PngWriter&) = delete;
-
-    size_t row_bytes() const { return row_bytes_; }
-
-    void row(const uint8_t* cur) {
-        const Bytes& line = lines_[filter(cur)];
-        zip_.next_in = const_cast<uint8_t*>(line.data());
-        zip_.avail_in = uInt(line.size());
-        while (zip_.avail_in) {
-            deflate(&zip_, Z_NO_FLUSH);
-            if (!zip_.avail_out) flush();
-        }
-        std::memcpy(prev_.data(), cur, row_bytes_);
-    }
-
-    void finish() {
-        while (deflate(&zip_, Z_FINISH) != Z_STREAM_END) flush();
-        flush();
-        chunk("IEND", nullptr, 0);
-    }
-
-private:
-    static void put32(uint8_t* p, uint32_t v) {
-        for (int i = 0; i < 4; i++) p[i] = uint8_t(v >> (24 - 8 * i));
-    }
-
-    void chunk(const char* type, const uint8_t* data, size_t size) {
-        uint8_t head[8], tail[4];
-        put32(head, uint32_t(size));
-        std::memcpy(head + 4, type, 4);
-        uLong crc = crc32(0, head + 4, 4);
-        if (size) crc = crc32(crc, data, uInt(size));
-        put32(tail, uint32_t(crc));
-        sink_(head, 8);
-        if (size) sink_(data, size);
-        sink_(tail, 4);
-    }
-
-    void flush() {
-        if (const size_t used = out_.size() - zip_.avail_out) chunk("IDAT", out_.data(), used);
-        zip_.next_out = out_.data();
-        zip_.avail_out = uInt(out_.size());
-    }
-
-    // PNG'nin beş kayıpsız satır filtresini dener, en iyi sıkışacak olanı seçer.
-    int filter(const uint8_t* cur) {
-        const uint8_t* prev = prev_.data();
-        uint8_t* out[5];
-        for (int f = 0; f < 5; f++) out[f] = lines_[f].data() + 1;
-        uint64_t sum[5] = {};
-        for (size_t i = 0; i < row_bytes_; i++) {
-            const int v = cur[i], b = prev[i];
-            const int a = i >= bpp_ ? cur[i - bpp_] : 0, c = i >= bpp_ ? prev[i - bpp_] : 0;
-            const int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
-            const int paeth = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-            const int guess[5] = {0, a, b, (a + b) >> 1, paeth};
-            for (int f = 0; f < 5; f++) {
-                const uint8_t d = uint8_t(v - guess[f]);
-                out[f][i] = d;
-                sum[f] += d < 128 ? d : 256 - d;
-            }
-        }
-        return int(std::min_element(sum, sum + 5) - sum);
-    }
-
-    const Sink& sink_;
-    size_t bpp_, row_bytes_;
-    Bytes prev_, out_, lines_[5];
-    z_stream zip_{};
-};
+// ------------------------------------------------------------------ PNG satırı
 
 // Kaynak satırını PNG bayt düzenine (16 bitte büyük-uçlu) yazar.
 void copy_row(const Image& img, int y, uint8_t* target, bool deep) {
@@ -270,6 +169,11 @@ void copy_row(const Image& img, int y, uint8_t* target, bool deep) {
 // -------------------------------------------------------------------- Dışa açık işlevler
 
 Info probe(const Bytes& file) { return open(file).info; }
+
+uint64_t decode_cost(const Info& info) {
+    // Çözücünün YUV'si + ara RGB + bizim kopyamız, biraz payla
+    return uint64_t(info.width) * uint64_t(info.height) * (info.bits > 8 ? 16 : 8) + (32 << 20);
+}
 
 Image decode(const Bytes& file) {
     Source s = open(file);
@@ -385,45 +289,59 @@ int merge(const std::vector<Reader>& files, const std::vector<Rect>& rects, int 
     if (files.empty() || files.size() != rects.size()) throw Error(ErrorCode::Decode, "nothing to merge");
     int bits = 8;
     Color color;
+    uint64_t cost = 1;  // bir fotoğrafı çözerken gereken en yüksek bellek
     for (size_t i = 0; i < files.size(); i++) {
         const Rect& r = rects[i];
         if (r.x < 0 || r.y < 0 || r.width < 1 || r.height < 1 || r.x > width - r.width || r.y > height - r.height)
             throw Error(ErrorCode::Decode, "photo outside of canvas");
         const Info info = probe(files[i]());
         bits = std::max(bits, info.bits);
+        cost = std::max(cost, decode_cost(info) + uint64_t(r.width) * uint64_t(r.height) * (info.bits > 8 ? 6 : 3));
         if (i == 0) color = info.color;
     }
     const bool deep = bits > 8;
     const size_t bpp = deep ? 6 : 3;
     PngWriter png(sink, width, height, deep, bits, color);
 
-    Bytes empty(png.row_bytes()), row;
+    Bytes empty(png.row_bytes());
     for (size_t i = 0; i < empty.size(); i++) empty[i] = background[deep ? i / 2 % 3 : i % 3];
 
-    // Her fotoğraf ilk satırına gelindiğinde çözülür, son satırından sonra bellekten atılır.
-    std::map<size_t, Image> open_images;
+    // Fotoğraf ilk satırına gelindiğinde çözülür, son satırından sonra bellekten atılır. Boş bellek
+    // yetiyorsa sıradaki fotoğraflar da aynı anda çözülür.
+    std::vector<Image> images(files.size());
+    std::vector<char> ready(files.size());
     size_t decoded = 0;
     int last = -1;
-    const auto report = [&](int y) {
-        const int percent = int(50 * decoded / files.size() + 50 * int64_t(y) / height);
+    const auto report = [&](size_t done, int y) {
+        const int percent = int(50 * done / files.size() + 50 * int64_t(y) / height);
         if (percent != last && !progress(last = percent)) throw Error(ErrorCode::Cancelled, "");
     };
+    const auto load = [&](int y) {
+        const int together = fitting(cost, std::min(cores(), int(files.size())));
+        std::vector<size_t> todo;
+        for (size_t i = 0; i < files.size(); i++)
+            if (!ready[i] && rects[i].y <= y) todo.push_back(i);
+        for (size_t i = 0; i < files.size() && int(todo.size()) < together; i++)
+            if (!ready[i] && rects[i].y > y) todo.push_back(i);
+        parallel(int(todo.size()), together, [&](int k) {
+            const size_t i = todo[size_t(k)];
+            images[i] = enlarge(decode(files[i]()), rects[i].width, rects[i].height);
+        }, [&](int done) { report(decoded + size_t(done), y); });
+        for (const size_t i : todo) ready[i] = 1;
+        decoded += todo.size();
+    };
     for (int y = 0; y < height; y++) {
-        row = empty;
+        uint8_t* row = png.next_row();
+        std::memcpy(row, empty.data(), empty.size());
         for (size_t i = 0; i < files.size(); i++) {
             const Rect& r = rects[i];
             if (y < r.y || y >= r.y + r.height) continue;
-            auto it = open_images.find(i);
-            if (it == open_images.end()) {
-                it = open_images.emplace(i, enlarge(decode(files[i]()), r.width, r.height)).first;
-                decoded++;
-                report(y);
-            }
-            copy_row(it->second, y - r.y, &row[r.x * bpp], deep);
-            if (y == r.y + r.height - 1) open_images.erase(it);
+            if (!ready[i]) load(y);
+            copy_row(images[i], y - r.y, row + r.x * bpp, deep);
+            if (y == r.y + r.height - 1) images[i] = {};
         }
-        png.row(row.data());
-        report(y);
+        png.commit();
+        report(decoded, y);
     }
     png.finish();
     progress(100);
