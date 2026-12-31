@@ -1621,9 +1621,17 @@ private:
     }
 
     Mat sample(const Mat& mx, const Mat& my, const Mat& valid, const Photo& p, const cv::Rect& area) const {
-        double x0, x1, y0, y1;
-        cv::minMaxLoc(mx, &x0, &x1, nullptr, nullptr, valid);
-        cv::minMaxLoc(my, &y0, &y1, nullptr, nullptr, valid);
+        // cv::minMaxLoc maskeyle kullanılmaz: x86 OpenCV'sindeki IPP maskenin sonundan ötesini okuyup çökebiliyor.
+        float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+        for (int y = 0; y < valid.rows; y++) {
+            const float *u = mx.ptr<float>(y), *v = my.ptr<float>(y);
+            const uchar* ok = valid.ptr(y);
+            for (int x = 0; x < valid.cols; x++) {
+                if (!ok[x]) continue;
+                x0 = std::min(x0, u[x]); x1 = std::max(x1, u[x]);
+                y0 = std::min(y0, v[x]); y1 = std::max(y1, v[x]);
+            }
+        }
         const Mat& full = p.pixels->view;
         const cv::Rect roi = cv::Rect(cv::Point(int(x0) - 6, int(y0) - 6), cv::Point(int(x1) + 8, int(y1) + 8)) &
                              cv::Rect(0, 0, full.cols, full.rows);
